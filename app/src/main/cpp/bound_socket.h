@@ -8,6 +8,11 @@ extern "C" {
 #endif
 
 /**
+ * Return monotonic clock timestamp in milliseconds.
+ */
+int64_t fuji_monotonic_ms(void);
+
+/**
  * Bind an existing socket descriptor to an Android Network handle.
  * If net_handle == 0, binding is skipped and 0 is returned.
  */

@@ -47,7 +47,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = application as FujiManagerApp
-        app.usbManager.refreshAttachedCamera()
 
         setContent {
             FujiManagerTheme {
@@ -98,7 +97,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(Unit) {
-                    refreshState()
                     viewModel.checkForAppUpdates(ignoredTag = getIgnoredUpdateTag(this@MainActivity))
                     // Richiede subito eventuali permessi runtime mancanti solo se nessuna X-T5 USB è collegata
                     if (app.usbManager.attachedCamera.value == null && !hasAllRuntimePermissions(this@MainActivity)) {
@@ -165,7 +163,8 @@ class MainActivity : ComponentActivity() {
                             viewModel.dismissAvailableUpdate()
                         },
                         onDismissUpdate = { viewModel.dismissAvailableUpdate() },
-                        onDismissUpdateStatus = { viewModel.dismissUpdateStatusMessage() }
+                        onDismissUpdateStatus = { viewModel.dismissUpdateStatusMessage() },
+                        batchProgressFlow = viewModel.batchProgress
                     )
                 }
             }

@@ -215,6 +215,7 @@ class ThumbDiskCache(
         const val MTIME_THROTTLE_MS = 60_000L
         private const val THUMB_EXT = ".jpg"
         private const val TMP_EXT = ".tmp"
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
         fun buildKey(
             cameraId: String,
@@ -233,7 +234,13 @@ class ThumbDiskCache(
             }
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(canonical.toByteArray(Charsets.UTF_8))
-            return digest.joinToString(separator = "") { "%02x".format(it) }
+            val hex = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val v = digest[i].toInt() and 0xFF
+                hex[i * 2] = HEX_CHARS[v ushr 4]
+                hex[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(hex)
         }
     }
 }

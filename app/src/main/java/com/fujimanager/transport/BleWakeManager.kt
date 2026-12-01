@@ -78,7 +78,7 @@ class BleWakeManager(
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            val elapsedMs = elapsedMsSince(gattConnectStartNs)
+            val elapsedMs = SessionLogBuffer.elapsedMsSince(gattConnectStartNs)
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 logBuffer?.log("BLE", "onConnectionStateChange error status=$status newState=$newState (${elapsedMs}ms)")
                 val err = IOException("GATT connection failed (status=$status, newState=$newState)")
@@ -285,7 +285,7 @@ class BleWakeManager(
             withTimeout(GATT_OP_TIMEOUT_MS) {
                 svcDef.await()
             }
-            logBuffer?.log("BLE", "Service discovery completed in ${elapsedMsSince(svcStartNs)}ms")
+            logBuffer?.log("BLE", "Service discovery completed in ${SessionLogBuffer.elapsedMsSince(svcStartNs)}ms")
 
             onWakeStarted()
 
@@ -541,11 +541,6 @@ class BleWakeManager(
         if (!granted) {
             throw SecurityException("Permesso BLUETOOTH_CONNECT non concesso")
         }
-    }
-
-    private fun elapsedMsSince(startNs: Long): Long {
-        if (startNs == 0L) return 0L
-        return ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
     }
 
     companion object {

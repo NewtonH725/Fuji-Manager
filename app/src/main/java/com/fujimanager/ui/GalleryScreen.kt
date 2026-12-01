@@ -77,13 +77,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fujimanager.BuildConfig
 import com.fujimanager.diagnostics.SessionLogEntry
 import com.fujimanager.session.SessionState
 import com.fujimanager.transport.TransportMode
 import com.fujimanager.updates.ReleaseUpdateInfo
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+
+private val EmptyBatchProgressFlow: StateFlow<BatchProgressUi?> = MutableStateFlow(null)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,7 +114,8 @@ fun GalleryScreen(
     onOpenUpdatePage: (ReleaseUpdateInfo) -> Unit = {},
     onIgnoreUpdateVersion: (ReleaseUpdateInfo) -> Unit = {},
     onDismissUpdate: () -> Unit = {},
-    onDismissUpdateStatus: () -> Unit = {}
+    onDismissUpdateStatus: () -> Unit = {},
+    batchProgressFlow: StateFlow<BatchProgressUi?> = EmptyBatchProgressFlow
 ) {
     val isDisconnected = uiState.sessionState is SessionState.Idle ||
         uiState.sessionState is SessionState.Error
@@ -223,25 +229,17 @@ fun GalleryScreen(
             )
         },
         bottomBar = {
-            val batchProgress = uiState.batchProgress
-            when {
-                batchProgress != null -> {
-                    BatchProgressBar(
-                        progress = batchProgress,
-                        onCancel = onCancelBatch
-                    )
-                }
-                uiState.selectedHandles.isNotEmpty() -> {
-                    SelectionActionBar(
-                        selectedJpegCount = uiState.selectedJpegCount,
-                        selectedRafCount = uiState.selectedRafCount,
-                        qualityMode = uiState.jpegQualityMode,
-                        onSelectQualityMode = onSelectQualityMode,
-                        onDownload = onDownloadSelected,
-                        onClear = onClearSelection
-                    )
-                }
-            }
+            GalleryBottomBar(
+                batchProgressFlow = batchProgressFlow,
+                selectedCount = uiState.selectedHandles.size,
+                selectedJpegCount = uiState.selectedJpegCount,
+                selectedRafCount = uiState.selectedRafCount,
+                qualityMode = uiState.jpegQualityMode,
+                onSelectQualityMode = onSelectQualityMode,
+                onDownload = onDownloadSelected,
+                onClear = onClearSelection,
+                onCancelBatch = onCancelBatch
+            )
         }
     ) { innerPadding ->
         Column(
@@ -519,6 +517,40 @@ private fun UpdateReleaseDialog(
             }
         }
     )
+}
+
+@Composable
+private fun GalleryBottomBar(
+    batchProgressFlow: StateFlow<BatchProgressUi?>,
+    selectedCount: Int,
+    selectedJpegCount: Int,
+    selectedRafCount: Int,
+    qualityMode: JpegQualityMode,
+    onSelectQualityMode: (JpegQualityMode) -> Unit,
+    onDownload: () -> Unit,
+    onClear: () -> Unit,
+    onCancelBatch: () -> Unit
+) {
+    val batchProgress by batchProgressFlow.collectAsStateWithLifecycle()
+    val currentProgress = batchProgress
+    when {
+        currentProgress != null -> {
+            BatchProgressBar(
+                progress = currentProgress,
+                onCancel = onCancelBatch
+            )
+        }
+        selectedCount > 0 -> {
+            SelectionActionBar(
+                selectedJpegCount = selectedJpegCount,
+                selectedRafCount = selectedRafCount,
+                qualityMode = qualityMode,
+                onSelectQualityMode = onSelectQualityMode,
+                onDownload = onDownload,
+                onClear = onClear
+            )
+        }
+    }
 }
 
 @Composable

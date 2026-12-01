@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "app.h"
@@ -25,8 +24,6 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
-
-#define FUJI_SCRATCH_BUF_SIZE ((size_t)FUJI_MAX_PARTIAL_OBJECT) /* 0x100000 = 1 MiB */
 
 /* Must match struct PtpCommPriv in third_party/libfuji/libpict/src/ip.c */
 typedef struct FujiIpCommPrivCompat {
@@ -45,20 +42,12 @@ typedef enum FujiTransportKind {
 typedef struct FujiSessionContext {
     FujiTransportKind transport;
     struct PtpRuntime *rt;
-    int sock_fd;
     int64_t net_handle;
     int io_timeout_ms;
-    int usb_fd;
-    int bulk_in_ep;
-    int bulk_out_ep;
-    int int_in_ep;
-    int usb_max_packet_size;
-    uint8_t *scratch_buf;
     bool session_open;
     bool resize_for_mobile;
     volatile sig_atomic_t cancel_flag;
     char camera_name[64];
-    int64_t last_connect_ms;
     char last_diag[256];
 } FujiSessionContext;
 
@@ -126,12 +115,6 @@ static void sanitize_ascii_string(char *dst, const char *src, size_t dst_size) {
         dst[i] = (c >= 0x20 && c <= 0x7E) ? (char)c : '_';
     }
     dst[i] = '\0';
-}
-
-static int64_t jni_monotonic_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
 static void set_diag_v(FujiSessionContext *ctx, const char *fmt, va_list args) {
@@ -227,25 +210,30 @@ static void free_ptp_avail_list(struct PtpRuntime *rt) {
     rt->avail = NULL;
 }
 
+static void detach_active_transport(FujiSessionContext *ctx) {
+    if (ctx == NULL || ctx->rt == NULL) {
+        return;
+    }
+    if (ctx->transport == TRANSPORT_IP) {
+        ptpip_device_close(ctx->rt);
+    } else if (ctx->transport == TRANSPORT_USB) {
+        usb_transport_detach(ctx->rt);
+    }
+    ctx->transport = TRANSPORT_NONE;
+}
+
 static void reset_session_transport_state(FujiSessionContext *ctx) {
     if (ctx == NULL || ctx->rt == NULL) {
         return;
     }
     struct PtpRuntime *rt = ctx->rt;
 
-    if (ctx->transport == TRANSPORT_IP) {
-        ptpip_device_close(rt);
-        ctx->sock_fd = -1;
-    } else if (ctx->transport == TRANSPORT_USB) {
-        usb_transport_detach(rt);
-        ctx->usb_fd = -1;
-    }
+    detach_active_transport(ctx);
 
     free_fuji_priv(rt);
     fuji_reset_ptp(rt);
     rt->userdata = ctx;
     rt->set_extra_socket_settings = jni_extra_socket_settings;
-    ctx->transport = TRANSPORT_NONE;
     ctx->session_open = false;
     ctx->cancel_flag = 0;
 }
@@ -334,10 +322,6 @@ int app_check_thread_cancel(struct PtpRuntime *r) {
     return 0;
 }
 
-int fuji_discovery_check_cancel(struct PtpRuntime *r) {
-    return app_check_thread_cancel(r);
-}
-
 int plat_update_object_info(struct PtpRuntime *r, int handle, const struct PtpObjectInfo *oi) {
     (void)r;
     (void)handle;
@@ -381,24 +365,14 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeCreate(JNIEnv *env, jobjec
         return 0;
     }
 
-    ctx->scratch_buf = (uint8_t *)malloc(FUJI_SCRATCH_BUF_SIZE);
-    if (ctx->scratch_buf == NULL) {
-        LOGE("Failed to allocate scratch_buf (%zu bytes)", FUJI_SCRATCH_BUF_SIZE);
-        free(ctx);
-        return 0;
-    }
-
     ctx->rt = fuji_ptp_new(PTP_IP_USB);
     if (ctx->rt == NULL) {
         LOGE("fuji_ptp_new failed");
-        free(ctx->scratch_buf);
         free(ctx);
         return 0;
     }
 
     ctx->transport = TRANSPORT_NONE;
-    ctx->sock_fd = -1;
-    ctx->usb_fd = -1;
     ctx->rt->userdata = ctx;
     ctx->rt->set_extra_socket_settings = jni_extra_socket_settings;
 
@@ -421,11 +395,7 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeDestroy(
 
     struct PtpRuntime *rt = ctx->rt;
     if (rt != NULL) {
-        if (ctx->transport == TRANSPORT_IP) {
-            ptpip_device_close(rt);
-        } else if (ctx->transport == TRANSPORT_USB) {
-            usb_transport_detach(rt);
-        }
+        detach_active_transport(ctx);
         free_fuji_priv(rt);
         if (rt->di != NULL) {
             free(rt->di);
@@ -441,10 +411,6 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeDestroy(
         ctx->rt = NULL;
     }
 
-    if (ctx->scratch_buf != NULL) {
-        free(ctx->scratch_buf);
-        ctx->scratch_buf = NULL;
-    }
     free(ctx);
 }
 
@@ -477,7 +443,7 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeConnectIp(
     ctx->io_timeout_ms = io_timeout_ms > 0 ? (int)io_timeout_ms : 6000;
     ctx->last_diag[0] = '\0';
 
-    int64_t start_ms = jni_monotonic_ms();
+    int64_t start_ms = fuji_monotonic_ms();
     int sock_fd = connect_bound_tcp_socket(
         ip_utf,
         (int)port,
@@ -485,8 +451,7 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeConnectIp(
         (int)connect_timeout_ms,
         ctx->io_timeout_ms
     );
-    int64_t elapsed_ms = jni_monotonic_ms() - start_ms;
-    ctx->last_connect_ms = elapsed_ms;
+    int64_t elapsed_ms = fuji_monotonic_ms() - start_ms;
 
     if (sock_fd < 0) {
         set_diag(
@@ -525,7 +490,6 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeConnectIp(
     memset(comm, 0, sizeof(*comm));
     comm->fd = sock_fd;
 
-    ctx->sock_fd = sock_fd;
     ctx->transport = TRANSPORT_IP;
 
     rt->connection_type = PTP_IP_USB;
@@ -590,11 +554,6 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeConnectUsb(
     );
 
     ctx->transport = TRANSPORT_USB;
-    ctx->usb_fd = (int)usb_fd;
-    ctx->bulk_in_ep = (int)bulk_in_ep;
-    ctx->bulk_out_ep = (int)bulk_out_ep;
-    ctx->int_in_ep = (int)int_in_ep;
-    ctx->usb_max_packet_size = (int)max_packet_size;
 
     fujipriv_t *fuji = fuji_get(ctx->rt);
     if (fuji != NULL) {
@@ -740,6 +699,32 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeSetResizeForMobile(
     return JNI_TRUE;
 }
 
+static jintArray build_reversed_jint_array(JNIEnv *env, const uint32_t *src, jsize count) {
+    if (count <= 0 || src == NULL) {
+        return (*env)->NewIntArray(env, 0);
+    }
+    jint *tmp = (jint *)malloc((size_t)count * sizeof(jint));
+    if (tmp == NULL) {
+        return NULL;
+    }
+    for (jsize i = 0; i < count; i++) {
+        tmp[i] = (jint)src[i];
+    }
+    if (count >= 2 && (uint32_t)tmp[0] < (uint32_t)tmp[count - 1]) {
+        for (jsize i = 0; i < count / 2; i++) {
+            jint swap = tmp[i];
+            tmp[i] = tmp[count - 1 - i];
+            tmp[count - 1 - i] = swap;
+        }
+    }
+    jintArray result = (*env)->NewIntArray(env, count);
+    if (result != NULL) {
+        (*env)->SetIntArrayRegion(env, result, 0, count, tmp);
+    }
+    free(tmp);
+    return result;
+}
+
 JNIEXPORT jintArray JNICALL
 Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeListObjectHandles(
     JNIEnv *env,
@@ -759,9 +744,6 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeListObjectHandles(
         return NULL;
     }
 
-    jint *tmp = NULL;
-    jsize count = 0;
-
     if (ctx->transport == TRANSPORT_USB) {
         struct PtpArray *arr = NULL;
         int rc = ptp_get_object_handles(rt, -1, 0x0, 0x0, &arr);
@@ -773,72 +755,44 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeListObjectHandles(
             }
             return NULL;
         }
-        count = (jsize)arr->length;
-        if (count > 0) {
-            tmp = (jint *)malloc((size_t)count * sizeof(jint));
-            if (tmp == NULL) {
-                free(arr);
-                return NULL;
-            }
-            for (jsize i = 0; i < count; i++) {
-                tmp[i] = (jint)arr->data[i];
-            }
-            /* Reverse ascending handles into newest-first order */
-            if (count >= 2 && (uint32_t)tmp[0] < (uint32_t)tmp[count - 1]) {
-                for (jsize i = 0; i < count / 2; i++) {
-                    jint swap = tmp[i];
-                    tmp[i] = tmp[count - 1 - i];
-                    tmp[count - 1 - i] = swap;
-                }
-            }
-        }
+        jintArray result = build_reversed_jint_array(env, arr->data, (jsize)arr->length);
         free(arr);
-    } else if (ctx->transport == TRANSPORT_IP) {
-        struct FujiCard *card = fuji_get_card(rt);
-        if (card != NULL && card->object_handle_list != NULL && card->n_available_objects > 0) {
-            count = (jsize)card->n_available_objects;
-            tmp = (jint *)malloc((size_t)count * sizeof(jint));
-            if (tmp == NULL) {
-                return NULL;
-            }
-            for (jsize i = 0; i < count; i++) {
-                tmp[i] = (jint)card->object_handle_list[i];
-            }
-            if (count >= 2 && (uint32_t)tmp[0] < (uint32_t)tmp[count - 1]) {
-                for (jsize i = 0; i < count / 2; i++) {
-                    jint swap = tmp[i];
-                    tmp[i] = tmp[count - 1 - i];
-                    tmp[count - 1 - i] = swap;
-                }
-            }
-        } else {
-            int n = fuji->num_objects;
-            if (n < 0 && card != NULL) {
-                n = (int)card->n_available_objects;
-            }
-            if (n > 0) {
-                count = (jsize)n;
-                tmp = (jint *)malloc((size_t)count * sizeof(jint));
-                if (tmp == NULL) {
-                    return NULL;
-                }
-                for (jsize i = 0; i < count; i++) {
-                    tmp[i] = (jint)(count - i);
-                }
-            }
-        }
-    } else {
-        return NULL;
+        return result;
     }
 
-    jintArray result = (*env)->NewIntArray(env, count);
-    if (result != NULL && count > 0 && tmp != NULL) {
-        (*env)->SetIntArrayRegion(env, result, 0, count, tmp);
-    }
-    if (tmp != NULL) {
+    if (ctx->transport == TRANSPORT_IP) {
+        struct FujiCard *card = fuji_get_card(rt);
+        if (card != NULL && card->object_handle_list != NULL && card->n_available_objects > 0) {
+            return build_reversed_jint_array(
+                env,
+                (const uint32_t *)card->object_handle_list,
+                (jsize)card->n_available_objects
+            );
+        }
+        int n = fuji->num_objects;
+        if (n < 0 && card != NULL) {
+            n = (int)card->n_available_objects;
+        }
+        if (n <= 0) {
+            return (*env)->NewIntArray(env, 0);
+        }
+        jsize count = (jsize)n;
+        jint *tmp = (jint *)malloc((size_t)count * sizeof(jint));
+        if (tmp == NULL) {
+            return NULL;
+        }
+        for (jsize i = 0; i < count; i++) {
+            tmp[i] = (jint)(count - i);
+        }
+        jintArray result = (*env)->NewIntArray(env, count);
+        if (result != NULL) {
+            (*env)->SetIntArrayRegion(env, result, 0, count, tmp);
+        }
         free(tmp);
+        return result;
     }
-    return result;
+
+    return NULL;
 }
 
 JNIEXPORT jobject JNICALL
@@ -963,8 +917,7 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetPartialObject(
     (void)thiz;
 
     FujiSessionContext *ctx = from_handle(session_ptr);
-    if (ctx == NULL || ctx->rt == NULL || ctx->scratch_buf == NULL ||
-        !ctx->session_open || out_buffer == NULL) {
+    if (ctx == NULL || ctx->rt == NULL || !ctx->session_open || out_buffer == NULL) {
         return PTP_RUNTIME_ERR;
     }
 
@@ -981,8 +934,8 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetPartialObject(
     if (req_len > (unsigned int)out_cap) {
         req_len = (unsigned int)out_cap;
     }
-    if (req_len > (unsigned int)FUJI_SCRATCH_BUF_SIZE) {
-        req_len = (unsigned int)FUJI_SCRATCH_BUF_SIZE;
+    if (req_len > (unsigned int)FUJI_MAX_PARTIAL_OBJECT) {
+        req_len = (unsigned int)FUJI_MAX_PARTIAL_OBJECT;
     }
 
     struct PtpRuntime *rt = ctx->rt;
@@ -1013,19 +966,15 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetPartialObject(
 
     uint8_t *payload = ptp_get_payload(rt);
     if (got > 0 && payload != NULL) {
-        memcpy(ctx->scratch_buf, payload, got);
-    }
-    ptp_mutex_unlock(rt);
-
-    if (got > 0) {
         (*env)->SetByteArrayRegion(
             env,
             out_buffer,
             0,
             (jsize)got,
-            (const jbyte *)ctx->scratch_buf
+            (const jbyte *)payload
         );
     }
+    ptp_mutex_unlock(rt);
 
     return (jint)got;
 }
@@ -1062,14 +1011,7 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeCloseSession(
     rt->io_kill_switch = 1;
     ctx->session_open = false;
 
-    if (ctx->transport == TRANSPORT_IP) {
-        ptpip_device_close(rt);
-        ctx->sock_fd = -1;
-    } else if (ctx->transport == TRANSPORT_USB) {
-        usb_transport_detach(rt);
-        ctx->usb_fd = -1;
-    }
-    ctx->transport = TRANSPORT_NONE;
+    detach_active_transport(ctx);
     ptp_mutex_unlock(rt);
 
     return close_rc == 0 ? JNI_TRUE : JNI_FALSE;

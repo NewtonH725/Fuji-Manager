@@ -43,6 +43,7 @@ EXCLUDED_LIBFUJI_LIB_C = {
     "jank.c": "Utility CLI / dump temporanee",
     "module.c": "Entry point modulo libpak (richiede <runtime.h>/<module.h>)",
     "bluetooth.c": "Driver BLE per libpak (richiede <runtime.h>/<bluetooth.h>; su Android si usa Android BluetoothGatt)",
+    "discovery.c": "Discovery SSDP/UDP desktop non usata su Android (handover via BLE GATT + IP fisso 192.168.0.1)",
 }
 
 EXCLUDED_FP_C = {
@@ -60,6 +61,11 @@ EXCLUDED_LIBPICT_C = {
     "log.c": "Logger default stdout/abort (sostituito da logger Android __android_log_print in fujijni)",
     "nikon.c": "Operazioni vendor Nikon (non incluse in PICT_CORE di camlib/CMakeLists.txt)",
     "error.c": "File legacy non incluso in PICT_CORE di camlib/CMakeLists.txt",
+    "canon.c": "Operazioni vendor Canon EOS inutilizzate da FujiManager",
+    "liveview.c": "Streaming LiveView inutilizzato da FujiManager",
+    "ml.c": "Estensioni Magic Lantern inutilizzate da FujiManager",
+    "bind.c": "Binding JSON desktop inutilizzato da FujiManager",
+    "generic.c": "Wrapper generici/EOS inutilizzati da FujiManager",
 }
 
 

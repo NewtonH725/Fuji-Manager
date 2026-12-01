@@ -13,6 +13,7 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import com.fujimanager.diagnostics.SessionLogBuffer
 import kotlinx.coroutines.CompletableDeferred
@@ -27,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Metadati di una fotocamera Fujifilm collegata via USB-C OTG.
  */
+@Immutable
 data class UsbCameraInfo(
     val deviceName: String,
     val productName: String,
@@ -179,7 +181,7 @@ class CameraUsbManager(
         if (!alreadyPermitted) {
             val permStartNs = System.nanoTime()
             val granted = requestRuntimePermission(device)
-            val permElapsedMs = ((System.nanoTime() - permStartNs) / 1_000_000L).coerceAtLeast(0L)
+            val permElapsedMs = SessionLogBuffer.elapsedMsSince(permStartNs)
             val finalPerm = granted && usbManager.hasPermission(device)
             logBuffer?.log("USB", "USB permission dialog result=$finalPerm (${permElapsedMs}ms)")
             if (!finalPerm) {

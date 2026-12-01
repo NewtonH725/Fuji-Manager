@@ -105,7 +105,7 @@ class CameraSessionController(
                     ssid = creds.ssid,
                     passphrase = creds.passphrase,
                     bssid = creds.bssid,
-                    onNetworkLost = ::handleTransportLost
+                    onNetworkLost = ::handleUnexpectedTransportDisconnect
                 )
 
                 transitionTo(SessionState.PtpHandshaking(mode))
@@ -155,7 +155,7 @@ class CameraSessionController(
                 transitionTo(SessionState.UsbConnecting)
                 val usbHandle = usbManager.openAndClaim(
                     deviceName = deviceName,
-                    onDetached = ::handleUsbDetached
+                    onDetached = ::handleUnexpectedTransportDisconnect
                 )
 
                 resolvedMode = TransportMode.UsbOtg(
@@ -527,19 +527,7 @@ class CameraSessionController(
         }
     }
 
-    private fun handleUsbDetached() {
-        transportDetachedFlag = true
-        transferCancelledFlag = true
-        val ptr = sessionPtr
-        if (ptr != 0L) {
-            nativeBridge.nativeNotifyTransportDetached(ptr)
-        }
-        externalScope.launch {
-            teardownInternal(SessionState.Idle)
-        }
-    }
-
-    private fun handleTransportLost() {
+    private fun handleUnexpectedTransportDisconnect() {
         transportDetachedFlag = true
         transferCancelledFlag = true
         val ptr = sessionPtr

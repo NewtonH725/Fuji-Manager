@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import com.fujimanager.diagnostics.SessionLogBuffer
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.IOException
@@ -20,6 +21,7 @@ import kotlin.coroutines.resumeWithException
  * Riferimento alla rete Wi-Fi effimera della fotocamera collegata tramite
  * `WifiNetworkSpecifier`.
  */
+@Immutable
 data class BoundWifiSession(
     val networkHandle: Long,
     val ssid: String
@@ -99,7 +101,7 @@ class CameraWifiManager(
                     if (slot.releasedManually.get()) return
                     if (!slot.availableHandled.compareAndSet(false, true)) return
                     val handle = network.networkHandle
-                    val elapsedMs = ((System.nanoTime() - requestStartNs) / 1_000_000L).coerceAtLeast(0L)
+                    val elapsedMs = SessionLogBuffer.elapsedMsSince(requestStartNs)
                     Log.d(TAG, "Joined camera Wi-Fi AP '$ssid' (netHandle=$handle)")
                     logBuffer?.log("WIFI", "onAvailable ssid='$ssid' netHandle=$handle in ${elapsedMs}ms")
                     if (cont.isActive) {
@@ -110,7 +112,7 @@ class CameraWifiManager(
                 override fun onUnavailable() {
                     if (slot.releasedManually.get()) return
                     activeSlot.compareAndSet(slot, null)
-                    val elapsedMs = ((System.nanoTime() - requestStartNs) / 1_000_000L).coerceAtLeast(0L)
+                    val elapsedMs = SessionLogBuffer.elapsedMsSince(requestStartNs)
                     logBuffer?.log("WIFI", "onUnavailable ssid='$ssid' after ${elapsedMs}ms")
                     if (cont.isActive) {
                         cont.resumeWithException(

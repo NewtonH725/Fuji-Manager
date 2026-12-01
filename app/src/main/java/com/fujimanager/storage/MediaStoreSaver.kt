@@ -12,7 +12,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.OutputStream
-import java.text.SimpleDateFormat
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.Locale
 
 enum class DownloadFormat {
@@ -238,6 +241,10 @@ class MediaStoreSaver(
     companion object {
         const val MIME_JPEG = "image/jpeg"
         const val MIME_FUJI_RAF = "image/x-fuji-raf"
+        private val UNSAFE_FILENAME_REGEX = Regex("[^A-Za-z0-9._-]")
+        private val PTP_DATE_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss", Locale.ROOT)
+                .withResolverStyle(ResolverStyle.STRICT)
 
         fun sanitizeDisplayName(rawFilename: String, format: DownloadFormat): String {
             val base = rawFilename
@@ -245,7 +252,7 @@ class MediaStoreSaver(
                 .substringAfterLast('\\')
                 .trim()
                 .ifEmpty { "FUJI_IMG" }
-                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .replace(UNSAFE_FILENAME_REGEX, "_")
 
             val lower = base.lowercase(Locale.ROOT)
             return when (format) {
@@ -267,9 +274,10 @@ class MediaStoreSaver(
             if (trimmed.length < 15) return null
             val core = trimmed.substring(0, 15)
             return runCatching {
-                SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).apply {
-                    isLenient = false
-                }.parse(core)?.time
+                LocalDateTime.parse(core, PTP_DATE_FORMATTER)
+                    .atZone(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
             }.getOrNull()
         }
     }

@@ -25,13 +25,15 @@ target_compile_definitions(fp_core PRIVATE
 
 target_compile_options(fp_core PRIVATE
     -std=c11
+    -ffunction-sections
+    -fdata-sections
     -Wno-unused-parameter
     -Wno-sign-compare
     -Wno-unused-variable
 )
 
 # ---------------------------------------------------------------------------
-# 2. libpict_core (camlib/libpict senza backend desktop/CLI/log)
+# 2. libpict_core (camlib/libpict senza backend desktop/CLI/log/Canon/LiveView/ML/Bind)
 # ---------------------------------------------------------------------------
 add_library(libpict_core STATIC
     "${LIBFUJI_ROOT}/libpict/src/operations.c"
@@ -40,14 +42,9 @@ add_library(libpict_core STATIC
     "${LIBFUJI_ROOT}/libpict/src/data.c"
     "${LIBFUJI_ROOT}/libpict/src/enum_dump.c"
     "${LIBFUJI_ROOT}/libpict/src/lib.c"
-    "${LIBFUJI_ROOT}/libpict/src/canon.c"
-    "${LIBFUJI_ROOT}/libpict/src/liveview.c"
-    "${LIBFUJI_ROOT}/libpict/src/ml.c"
     "${LIBFUJI_ROOT}/libpict/src/conv.c"
-    "${LIBFUJI_ROOT}/libpict/src/generic.c"
     "${LIBFUJI_ROOT}/libpict/src/transport.c"
     "${LIBFUJI_ROOT}/libpict/src/ip.c"
-    "${LIBFUJI_ROOT}/libpict/src/bind.c"
     "${LIBFUJI_ROOT}/libpict/src/stuff.c"
 )
 
@@ -62,18 +59,19 @@ target_compile_definitions(libpict_core PRIVATE
 
 target_compile_options(libpict_core PRIVATE
     -std=c11
+    -ffunction-sections
+    -fdata-sections
     -Wno-unused-parameter
     -Wno-sign-compare
     -Wno-unused-variable
 )
 
 # ---------------------------------------------------------------------------
-# 3. libfuji_core (protocollo Fujifilm PTP/IP & PTP/USB)
+# 3. libfuji_core (protocollo Fujifilm PTP/IP & PTP/USB senza SSDP desktop)
 # ---------------------------------------------------------------------------
 add_library(libfuji_core STATIC
     "${LIBFUJI_ROOT}/lib/fuji.c"
     "${LIBFUJI_ROOT}/lib/data.c"
-    "${LIBFUJI_ROOT}/lib/discovery.c"
     "${LIBFUJI_ROOT}/lib/fuji_usb.c"
     "${LIBFUJI_ROOT}/lib/exif.c"
 )
@@ -89,6 +87,8 @@ target_compile_definitions(libfuji_core PRIVATE
 
 target_compile_options(libfuji_core PRIVATE
     -std=c11
+    -ffunction-sections
+    -fdata-sections
     -Wno-unused-parameter
     -Wno-sign-compare
     -Wno-unused-variable
@@ -122,13 +122,18 @@ target_compile_definitions(fujijni PRIVATE
 
 target_compile_options(fujijni PRIVATE
     -std=c11
+    -ffunction-sections
+    -fdata-sections
     -Wall
     -Wextra
     -Wno-unused-parameter
     -Werror=incompatible-pointer-types
 )
 
-target_link_options(fujijni PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_options(fujijni PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,--gc-sections"
+)
 
 find_library(ANDROID_LIB android REQUIRED)
 find_library(LOG_LIB log REQUIRED)

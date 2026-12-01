@@ -18,7 +18,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
 
-static int64_t monotonic_ms(void) {
+int64_t fuji_monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
@@ -58,7 +58,7 @@ int connect_bound_tcp_socket(
         io_timeout_ms = 6000;
     }
 
-    int64_t start_ms = monotonic_ms();
+    int64_t start_ms = fuji_monotonic_ms();
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -99,17 +99,17 @@ int connect_bound_tcp_socket(
     if (rc < 0) {
         if (errno != EINPROGRESS) {
             LOGE("connect(%s:%d) failed immediately after %lld ms: errno=%d (%s)",
-                 ip, port, (long long)(monotonic_ms() - start_ms), errno, strerror(errno));
+                 ip, port, (long long)(fuji_monotonic_ms() - start_ms), errno, strerror(errno));
             close(fd);
             return -1;
         }
 
         int64_t deadline = start_ms + connect_timeout_ms;
         while (1) {
-            int64_t remaining = deadline - monotonic_ms();
+            int64_t remaining = deadline - fuji_monotonic_ms();
             if (remaining <= 0) {
                 LOGE("connect(%s:%d) timed out after %lld ms (limit=%d ms)",
-                     ip, port, (long long)(monotonic_ms() - start_ms), connect_timeout_ms);
+                     ip, port, (long long)(fuji_monotonic_ms() - start_ms), connect_timeout_ms);
                 close(fd);
                 return -1;
             }
@@ -125,13 +125,13 @@ int connect_bound_tcp_socket(
                     continue;
                 }
                 LOGE("poll() failed during connect after %lld ms: errno=%d (%s)",
-                     (long long)(monotonic_ms() - start_ms), errno, strerror(errno));
+                     (long long)(fuji_monotonic_ms() - start_ms), errno, strerror(errno));
                 close(fd);
                 return -1;
             }
             if (poll_rc == 0) {
                 LOGE("poll() timed out connecting to %s:%d after %lld ms",
-                     ip, port, (long long)(monotonic_ms() - start_ms));
+                     ip, port, (long long)(fuji_monotonic_ms() - start_ms));
                 close(fd);
                 return -1;
             }
@@ -140,13 +140,13 @@ int connect_bound_tcp_socket(
             socklen_t so_len = sizeof(so_err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0) {
                 LOGE("getsockopt(SO_ERROR) failed after %lld ms: errno=%d (%s)",
-                     (long long)(monotonic_ms() - start_ms), errno, strerror(errno));
+                     (long long)(fuji_monotonic_ms() - start_ms), errno, strerror(errno));
                 close(fd);
                 return -1;
             }
             if (so_err != 0) {
                 LOGE("connect(%s:%d) failed via SO_ERROR=%d (%s) after %lld ms",
-                     ip, port, so_err, strerror(so_err), (long long)(monotonic_ms() - start_ms));
+                     ip, port, so_err, strerror(so_err), (long long)(fuji_monotonic_ms() - start_ms));
                 close(fd);
                 return -1;
             }
@@ -175,6 +175,6 @@ int connect_bound_tcp_socket(
     }
 
     LOGD("connect_bound_tcp_socket(%s:%d, net_handle=%lld) connected in %lld ms (fd=%d)",
-         ip, port, (long long)net_handle, (long long)(monotonic_ms() - start_ms), fd);
+         ip, port, (long long)net_handle, (long long)(fuji_monotonic_ms() - start_ms), fd);
     return fd;
 }

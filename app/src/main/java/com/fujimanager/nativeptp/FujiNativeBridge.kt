@@ -86,12 +86,6 @@ interface NativePtpBridge {
  * che operano su flag atomici/kill-switch per interrompere I/O bloccati.
  */
 object FujiNativeBridge : NativePtpBridge {
-    const val PARTIAL_OBJECT_CHUNK_SIZE: Int = NativePtpBridge.PARTIAL_OBJECT_CHUNK_SIZE
-    const val DEFAULT_CAMERA_IP: String = NativePtpBridge.DEFAULT_CAMERA_IP
-    const val DEFAULT_CAMERA_PORT: Int = NativePtpBridge.DEFAULT_CAMERA_PORT
-    const val DEFAULT_CONNECT_TIMEOUT_MS: Int = NativePtpBridge.DEFAULT_CONNECT_TIMEOUT_MS
-    const val DEFAULT_IO_TIMEOUT_MS: Int = NativePtpBridge.DEFAULT_IO_TIMEOUT_MS
-
     init {
         System.loadLibrary("fujijni")
     }

@@ -11,42 +11,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _doe_env import ROOT_DIR, TMP_DIR, build_android_env
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+
 APP_GRADLE = ROOT_DIR / "app" / "build.gradle.kts"
-TMP_DIR = ROOT_DIR / ".tmp"
 RELEASE_APK = ROOT_DIR / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
 UNSIGNED_APK = ROOT_DIR / "app" / "build" / "outputs" / "apk" / "release" / "app-release-unsigned.apk"
 
 VERSION_CODE_RE = re.compile(r"(versionCode\s*=\s*)(\d+)")
 VERSION_NAME_RE = re.compile(r'(versionName\s*=\s*")([^"]+)(")')
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
-
-
-def load_dotenv(env_path: Path) -> dict[str, str]:
-    loaded: dict[str, str] = {}
-    if not env_path.exists():
-        return loaded
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ and val:
-            loaded[key] = val
-    return loaded
-
-
-def build_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.update(load_dotenv(ROOT_DIR / ".env"))
-    default_sdk = Path.home() / "Android" / "Sdk"
-    if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" not in env and default_sdk.exists():
-        env["ANDROID_HOME"] = str(default_sdk)
-        env["ANDROID_SDK_ROOT"] = str(default_sdk)
-    return env
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -98,7 +72,7 @@ def main() -> int:
         return 1
     tag_name = f"v{clean_version}"
 
-    env = build_env()
+    env = build_android_env()
 
     if not args.allow_dirty and not args.skip_push:
         status_proc = subprocess.run(

@@ -1,6 +1,7 @@
 package com.fujimanager.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -49,6 +50,7 @@ enum class ItemTransferStatus {
     ERR
 }
 
+@Immutable
 data class BatchProgressUi(
     val currentItemIndex: Int,
     val totalItems: Int,
@@ -57,6 +59,7 @@ data class BatchProgressUi(
     val totalBytes: Long
 )
 
+@Immutable
 data class BatchSummaryUi(
     val savedJpegCount: Int,
     val savedRafCount: Int,
@@ -64,6 +67,7 @@ data class BatchSummaryUi(
     val cancelled: Boolean
 )
 
+@Immutable
 data class GalleryUiState(
     val sessionState: SessionState = SessionState.Idle,
     val activeTransport: TransportMode? = null,
@@ -81,7 +85,7 @@ data class GalleryUiState(
     val selectedRafCount: Int = 0,
     val jpegQualityMode: JpegQualityMode = JpegQualityMode.RESIZED_3M,
     val itemStatuses: Map<Int, ItemTransferStatus> = emptyMap(),
-    val batchProgress: BatchProgressUi? = null,
+    val isBatchActive: Boolean = false,
     val batchSummary: BatchSummaryUi? = null,
     val availableUpdate: ReleaseUpdateInfo? = null,
     val updateStatusMessage: String? = null
@@ -153,6 +157,9 @@ class GalleryViewModel(
     private val _uiState = MutableStateFlow(GalleryUiState())
     val uiState: StateFlow<GalleryUiState> = _uiState.asStateFlow()
 
+    private val _batchProgress = MutableStateFlow<BatchProgressUi?>(null)
+    val batchProgress: StateFlow<BatchProgressUi?> = _batchProgress.asStateFlow()
+
     private val _thumbnails = mutableStateMapOf<Int, ImageBitmap>()
     val thumbnails: Map<Int, ImageBitmap> get() = _thumbnails
 
@@ -187,24 +194,12 @@ class GalleryViewModel(
                         lastReadyHandles = state.objectHandles
 
                         if (isNewList) {
-                            unsupportedHandles.clear()
-                            ramCache.clear()
-                            _thumbnails.clear()
-                            _uiState.update { current ->
-                                current.copy(
-                                    sessionState = state,
-                                    activeTransport = state.transport,
-                                    allHandles = state.objectHandles,
-                                    displayedHandles = state.objectHandles,
-                                    objectInfoMap = emptyMap(),
-                                    selectedHandles = emptySet(),
-                                    selectedJpegCount = 0,
-                                    selectedRafCount = 0,
-                                    itemStatuses = emptyMap(),
-                                    isFilterIndexing = false,
-                                    indexedCount = 0
-                                )
-                            }
+                            resetCatalogCachesAndState(
+                                newState = state,
+                                transport = state.transport,
+                                handles = state.objectHandles,
+                                clearItemStatuses = true
+                            )
                             if (_uiState.value.activeFilter != MediaFilter.ALL) {
                                 startFilterIndexing(_uiState.value.activeFilter)
                             } else if (state.objectHandles.isNotEmpty()) {
@@ -216,23 +211,29 @@ class GalleryViewModel(
                     }
 
                     is SessionState.Transferring -> {
-                        _uiState.update { current ->
-                            val total = if (state.totalBytes > 0L) state.totalBytes else (current.batchProgress?.totalBytes ?: 0L)
-                            current.copy(
-                                sessionState = state,
-                                activeTransport = state.transport,
-                                batchProgress = if (currentBatchTotal > 0) {
-                                    BatchProgressUi(
-                                        currentItemIndex = currentBatchIndex,
-                                        totalItems = currentBatchTotal,
-                                        filename = state.filename,
-                                        bytesTransferred = state.bytesTransferred,
-                                        totalBytes = total
-                                    )
-                                } else {
-                                    current.batchProgress
-                                }
+                        if (currentBatchTotal > 0) {
+                            val total = if (state.totalBytes > 0L) {
+                                state.totalBytes
+                            } else {
+                                _batchProgress.value?.totalBytes ?: 0L
+                            }
+                            _batchProgress.value = BatchProgressUi(
+                                currentItemIndex = currentBatchIndex,
+                                totalItems = currentBatchTotal,
+                                filename = state.filename,
+                                bytesTransferred = state.bytesTransferred,
+                                totalBytes = total
                             )
+                        }
+                        if (_uiState.value.sessionState !is SessionState.Transferring ||
+                            _uiState.value.activeTransport != state.transport
+                        ) {
+                            _uiState.update { current ->
+                                current.copy(
+                                    sessionState = state,
+                                    activeTransport = state.transport
+                                )
+                            }
                         }
                     }
 
@@ -242,24 +243,13 @@ class GalleryViewModel(
                         filterIndexJob?.cancel()
                         lastReadyTransport = null
                         lastReadyHandles = emptyList()
-                        unsupportedHandles.clear()
-                        ramCache.clear()
-                        _thumbnails.clear()
-                        _uiState.update { current ->
-                            current.copy(
-                                sessionState = state,
-                                activeTransport = null,
-                                allHandles = emptyList(),
-                                displayedHandles = emptyList(),
-                                objectInfoMap = emptyMap(),
-                                selectedHandles = emptySet(),
-                                selectedJpegCount = 0,
-                                selectedRafCount = 0,
-                                isFilterIndexing = false,
-                                indexedCount = 0,
-                                batchProgress = null
-                            )
-                        }
+                        _batchProgress.value = null
+                        resetCatalogCachesAndState(
+                            newState = state,
+                            transport = null,
+                            handles = emptyList(),
+                            clearItemStatuses = false
+                        )
                     }
 
                     SessionState.BleConnecting,
@@ -346,7 +336,7 @@ class GalleryViewModel(
     }
 
     fun toggleSelection(handle: Int) {
-        if (_uiState.value.batchProgress != null) return
+        if (_uiState.value.isBatchActive) return
         val wasSelected = handle in _uiState.value.selectedHandles
         val updatedSelection = _uiState.value.selectedHandles.toMutableSet().apply {
             if (wasSelected) remove(handle) else add(handle)
@@ -406,7 +396,7 @@ class GalleryViewModel(
     fun onVisibleRangeChanged(firstVisibleIndex: Int, lastVisibleIndex: Int) {
         val handles = _uiState.value.displayedHandles
         if (handles.isEmpty()) return
-        if (_uiState.value.batchProgress != null || sessionController.isTransferActive) return
+        if (_uiState.value.isBatchActive || sessionController.isTransferActive) return
 
         val orderedHandles = computePrefetchOrder(
             handles = handles,
@@ -481,6 +471,7 @@ class GalleryViewModel(
             val resizePreference = _uiState.value.jpegQualityMode == JpegQualityMode.RESIZED_3M
 
             currentBatchTotal = handlesToDownload.size
+            _uiState.update { it.copy(isBatchActive = true) }
             try {
                 for ((idx, handle) in handlesToDownload.withIndex()) {
                     currentBatchIndex = idx + 1
@@ -523,17 +514,13 @@ class GalleryViewModel(
                     val captureMs = MediaStoreSaver.parsePtpCaptureDateMillis(resolvedInfo.captureDate)
                     val filename = resolvedInfo.filename
 
-                    _uiState.update {
-                        it.copy(
-                            batchProgress = BatchProgressUi(
-                                currentItemIndex = currentBatchIndex,
-                                totalItems = currentBatchTotal,
-                                filename = filename,
-                                bytesTransferred = 0L,
-                                totalBytes = resolvedInfo.compressedSize
-                            )
-                        )
-                    }
+                    _batchProgress.value = BatchProgressUi(
+                        currentItemIndex = currentBatchIndex,
+                        totalItems = currentBatchTotal,
+                        filename = filename,
+                        bytesTransferred = 0L,
+                        totalBytes = resolvedInfo.compressedSize
+                    )
 
                     try {
                         if (transport is TransportMode.UsbOtg && format == DownloadFormat.JPEG_RESIZED) {
@@ -594,9 +581,10 @@ class GalleryViewModel(
             } finally {
                 currentBatchIndex = 0
                 currentBatchTotal = 0
+                _batchProgress.value = null
                 _uiState.update {
                     it.copy(
-                        batchProgress = null,
+                        isBatchActive = false,
                         batchSummary = BatchSummaryUi(
                             savedJpegCount = savedJpeg,
                             savedRafCount = savedRaf,
@@ -614,6 +602,33 @@ class GalleryViewModel(
         batchJob?.cancel()
     }
 
+    private fun resetCatalogCachesAndState(
+        newState: SessionState,
+        transport: TransportMode?,
+        handles: List<Int>,
+        clearItemStatuses: Boolean
+    ) {
+        unsupportedHandles.clear()
+        ramCache.clear()
+        _thumbnails.clear()
+        _uiState.update { current ->
+            current.copy(
+                sessionState = newState,
+                activeTransport = transport,
+                allHandles = handles,
+                displayedHandles = handles,
+                objectInfoMap = emptyMap(),
+                selectedHandles = emptySet(),
+                selectedJpegCount = 0,
+                selectedRafCount = 0,
+                itemStatuses = if (clearItemStatuses) emptyMap() else current.itemStatuses,
+                isFilterIndexing = false,
+                indexedCount = 0,
+                isBatchActive = false
+            )
+        }
+    }
+
     private fun startFilterIndexing(targetFilter: MediaFilter) {
         filterIndexJob?.cancel()
         val handlesToInspect = _uiState.value.allHandles.filter {
@@ -627,6 +642,7 @@ class GalleryViewModel(
 
         _uiState.update { it.copy(isFilterIndexing = true) }
         filterIndexJob = viewModelScope.launch {
+            val pending = ArrayList<Pair<Int, NativeObjectInfo>>(FILTER_INDEX_BATCH_SIZE)
             try {
                 for (handle in handlesToInspect) {
                     if (_uiState.value.activeFilter != targetFilter) break
@@ -634,23 +650,52 @@ class GalleryViewModel(
 
                     val info = sessionController.fetchObjectInfo(handle)
                     if (info != null) {
-                        applyObjectInfo(handle, info)
+                        pending.add(handle to info)
+                        if (pending.size >= FILTER_INDEX_BATCH_SIZE) {
+                            applyObjectInfoBatch(pending.toList())
+                            pending.clear()
+                        }
                     }
                 }
             } finally {
+                if (pending.isNotEmpty()) {
+                    applyObjectInfoBatch(pending.toList())
+                }
                 _uiState.update { it.copy(isFilterIndexing = false) }
             }
         }
     }
 
     private fun applyObjectInfo(handle: Int, info: NativeObjectInfo) {
-        if (!info.isSupportedPhoto) {
-            unsupportedHandles.add(handle)
+        applyObjectInfoBatch(listOf(handle to info))
+    }
+
+    private fun applyObjectInfoBatch(entries: List<Pair<Int, NativeObjectInfo>>) {
+        if (entries.isEmpty()) return
+        var hasUnsupported = false
+        for ((handle, info) in entries) {
+            if (!info.isSupportedPhoto) {
+                unsupportedHandles.add(handle)
+                hasUnsupported = true
+            }
         }
         _uiState.update { current ->
-            val updatedMap = current.objectInfoMap + (handle to info)
-            val filtered = filterHandles(current.allHandles, updatedMap, current.activeFilter, unsupportedHandles)
-            val (jpegs, rafs) = countSelectedTypes(current.selectedHandles, updatedMap)
+            val updatedMap = HashMap<Int, NativeObjectInfo>(current.objectInfoMap.size + entries.size).apply {
+                putAll(current.objectInfoMap)
+                for ((handle, info) in entries) {
+                    put(handle, info)
+                }
+            }
+            val filtered = if (current.activeFilter == MediaFilter.ALL && !hasUnsupported) {
+                current.displayedHandles
+            } else {
+                filterHandles(current.allHandles, updatedMap, current.activeFilter, unsupportedHandles)
+            }
+            val (jpegs, rafs) = if (current.selectedHandles.isEmpty()) {
+                0 to 0
+            } else {
+                countSelectedTypes(current.selectedHandles, updatedMap)
+            }
             current.copy(
                 objectInfoMap = updatedMap,
                 displayedHandles = filtered,
@@ -693,6 +738,7 @@ class GalleryViewModel(
     companion object {
         const val PREFETCH_AHEAD_COUNT = 18
         const val PREFETCH_BEHIND_COUNT = 6
+        private const val FILTER_INDEX_BATCH_SIZE = 16
         private const val STABLE_CAMERA_ID = "FUJIFILM_X-T5"
 
         fun computePrefetchOrder(

@@ -91,7 +91,7 @@ class CameraSessionService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_camera)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setContentIntent(contentIntent)

@@ -1,6 +1,8 @@
 package com.fujimanager
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import com.fujimanager.diagnostics.SessionLogBuffer
 import com.fujimanager.nativeptp.FujiNativeBridge
@@ -76,7 +78,10 @@ class FujiManagerApp : Application() {
             externalScope = appScope,
             logBuffer = sessionLogBuffer
         )
-        updateChecker = GitHubReleaseUpdateChecker(logBuffer = sessionLogBuffer)
+        updateChecker = GitHubReleaseUpdateChecker(
+            logBuffer = sessionLogBuffer,
+            isNetworkAvailable = { hasInternetConnectivity() }
+        )
 
         observeSessionForForegroundService()
     }
@@ -203,6 +208,13 @@ class FujiManagerApp : Application() {
                 }
             }
         }
+    }
+
+    private fun hasInternetConnectivity(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     companion object {

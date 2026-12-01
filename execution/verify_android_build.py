@@ -19,9 +19,9 @@ import sys
 import time
 from pathlib import Path
 
+from _doe_env import ROOT_DIR, TMP_DIR, build_android_env
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-TMP_DIR = ROOT_DIR / ".tmp"
+
 LOG_FILE = TMP_DIR / "last_build.log"
 APK_DEBUG_PATH = ROOT_DIR / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
 
@@ -29,39 +29,6 @@ ERROR_LINE_RE = re.compile(
     r"(^e:\s|error:|FAILURE:|\* What went wrong:|CMake Error|ld\.lld:|clang:|FATAL:|Execution failed for task)",
     re.IGNORECASE,
 )
-
-
-def load_dotenv(env_path: Path) -> dict[str, str]:
-    """Legge variabili KEY=VALUE da .env senza sovrascrivere l'ambiente gia' impostato."""
-    loaded: dict[str, str] = {}
-    if not env_path.exists():
-        return loaded
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ and val:
-            loaded[key] = val
-    return loaded
-
-
-def build_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.update(load_dotenv(ROOT_DIR / ".env"))
-
-    default_sdk = Path.home() / "Android" / "Sdk"
-    if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" not in env and default_sdk.exists():
-        env["ANDROID_HOME"] = str(default_sdk)
-        env["ANDROID_SDK_ROOT"] = str(default_sdk)
-    elif "ANDROID_SDK_ROOT" in env and "ANDROID_HOME" not in env:
-        env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
-    elif "ANDROID_HOME" in env and "ANDROID_SDK_ROOT" not in env:
-        env["ANDROID_SDK_ROOT"] = env["ANDROID_HOME"]
-
-    return env
 
 
 def run_gradle_task(task: str, env: dict[str, str], log_handle) -> tuple[bool, float, list[str]]:
@@ -118,7 +85,7 @@ def main() -> int:
         return 1
 
     TMP_DIR.mkdir(parents=True, exist_ok=True)
-    env = build_env()
+    env = build_android_env()
 
     tasks: list[str] = []
     if args.clean:

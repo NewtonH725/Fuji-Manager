@@ -1,11 +1,12 @@
 package com.fujimanager.nativeptp
 
-import java.util.Locale
+import androidx.compose.runtime.Immutable
 
 /**
  * Metadati PTP di un oggetto sulla scheda SD della fotocamera Fujifilm,
  * istanziato direttamente dal layer JNI `fujijni`.
  */
+@Immutable
 data class NativeObjectInfo(
     val objectHandle: Int,
     val storageId: Int,
@@ -17,8 +18,8 @@ data class NativeObjectInfo(
     val imageHeight: Int,
     val thumbCompressedSize: Int
 ) {
-    private val normalizedName: String
-        get() = filename.trim().lowercase(Locale.ROOT)
+    private fun hasExtension(ext: String): Boolean =
+        filename.trimEnd().endsWith(ext, ignoreCase = true)
 
     val isAssociation: Boolean
         get() = objectFormat == PTP_OF_ASSOCIATION
@@ -30,7 +31,7 @@ data class NativeObjectInfo(
                 return true
             }
             return (objectFormat == PTP_OF_UNDEFINED || objectFormat == 0) &&
-                (normalizedName.endsWith(".jpg") || normalizedName.endsWith(".jpeg"))
+                (hasExtension(".jpg") || hasExtension(".jpeg"))
         }
 
     val isRaf: Boolean
@@ -39,7 +40,7 @@ data class NativeObjectInfo(
             if (objectFormat == PTP_OF_FUJI_RAF || objectFormat == PTP_OF_FUJI_RAF_ALT) {
                 return true
             }
-            return !isJpeg && normalizedName.endsWith(".raf")
+            return !isJpeg && hasExtension(".raf")
         }
 
     val isSupportedPhoto: Boolean

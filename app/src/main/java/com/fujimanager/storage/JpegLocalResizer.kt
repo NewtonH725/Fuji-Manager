@@ -53,10 +53,7 @@ class JpegLocalResizer(
             }
             validatingOut.validateComplete()
 
-            // 2. Legge i tag EXIF principali dal file sorgente
-            val preservedExif = readPreservedExifTags(srcTemp)
-
-            // 3. Calcola inSampleSize senza caricare la bitmap full-res in RAM
+            // 2. Calcola dimensioni sorgente senza caricare la bitmap in RAM
             val boundsOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
             }
@@ -65,59 +62,64 @@ class JpegLocalResizer(
                 throw IOException("Impossibile leggere dimensioni JPEG da $filename")
             }
 
-            val sampleSize = calculateInSampleSize(
-                width = boundsOpts.outWidth,
-                height = boundsOpts.outHeight,
-                maxLongEdge = MAX_LONG_EDGE_PX
-            )
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-
-            val sampledBitmap = BitmapFactory.decodeFile(srcTemp.absolutePath, decodeOpts)
-                ?: throw IOException("Decodifica JPEG fallita per $filename")
-
-            val (targetW, targetH) = computeTargetDimensions(
-                width = sampledBitmap.width,
-                height = sampledBitmap.height,
-                maxLongEdge = MAX_LONG_EDGE_PX
-            )
-
-            val outputBitmap = if (targetW != sampledBitmap.width || targetH != sampledBitmap.height) {
-                try {
-                    Bitmap.createScaledBitmap(sampledBitmap, targetW, targetH, true)
-                } finally {
-                    sampledBitmap.recycle()
-                }
+            // Se già <= MAX_LONG_EDGE_PX, evita decodifica Bitmap e ricompressione lossy
+            val fileToSave = if (maxOf(boundsOpts.outWidth, boundsOpts.outHeight) <= MAX_LONG_EDGE_PX) {
+                srcTemp
             } else {
-                sampledBitmap
-            }
-
-            // 4. Comprime a qualità 88% su dstTemp e ricicla la bitmap
-            try {
-                FileOutputStream(dstTemp).use { out ->
-                    if (!outputBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
-                        throw IOException("Compressione JPEG locale fallita per $filename")
-                    }
-                    out.flush()
+                val preservedExif = readPreservedExifTags(srcTemp)
+                val sampleSize = calculateInSampleSize(
+                    width = boundsOpts.outWidth,
+                    height = boundsOpts.outHeight,
+                    maxLongEdge = MAX_LONG_EDGE_PX
+                )
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-            } finally {
-                outputBitmap.recycle()
+
+                val sampledBitmap = BitmapFactory.decodeFile(srcTemp.absolutePath, decodeOpts)
+                    ?: throw IOException("Decodifica JPEG fallita per $filename")
+
+                val (targetW, targetH) = computeTargetDimensions(
+                    width = sampledBitmap.width,
+                    height = sampledBitmap.height,
+                    maxLongEdge = MAX_LONG_EDGE_PX
+                )
+
+                val outputBitmap = if (targetW != sampledBitmap.width || targetH != sampledBitmap.height) {
+                    try {
+                        Bitmap.createScaledBitmap(sampledBitmap, targetW, targetH, true)
+                    } finally {
+                        sampledBitmap.recycle()
+                    }
+                } else {
+                    sampledBitmap
+                }
+
+                try {
+                    FileOutputStream(dstTemp).use { out ->
+                        if (!outputBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
+                            throw IOException("Compressione JPEG locale fallita per $filename")
+                        }
+                        out.flush()
+                    }
+                } finally {
+                    outputBitmap.recycle()
+                }
+
+                writePreservedExifTags(dstTemp, preservedExif, targetW, targetH)
+                dstTemp
             }
 
-            // 5. Ripristina i tag EXIF principali (orientamento, data scatto, camera/lente)
-            writePreservedExifTags(dstTemp, preservedExif, targetW, targetH)
-
-            // 6. Salva atomicamente in MediaStore con validazione esatta
-            val resizedSize = dstTemp.length()
+            // Salva atomicamente in MediaStore con validazione esatta
+            val outputSize = fileToSave.length()
             mediaStoreSaver.savePhotoAtomically(
                 filename = filename,
                 format = DownloadFormat.JPEG_RESIZED,
-                expectedSize = resizedSize,
+                expectedSize = outputSize,
                 captureDateMillis = captureDateMillis
             ) { mediaOut ->
-                FileInputStream(dstTemp).use { input ->
+                FileInputStream(fileToSave).use { input ->
                     val copyBuf = ByteArray(STREAM_COPY_BUFFER_BYTES)
                     while (true) {
                         val read = input.read(copyBuf)

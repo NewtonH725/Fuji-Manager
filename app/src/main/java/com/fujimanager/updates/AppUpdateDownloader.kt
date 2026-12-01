@@ -60,8 +60,10 @@ object AppUpdateDownloader {
         runCatching { context.startActivity(intent) }
     }
 
+    private val UNSAFE_APK_NAME_REGEX = Regex("[^A-Za-z0-9._-]")
+
     private fun sanitizeApkFilename(raw: String): String {
-        val clean = raw.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val clean = raw.replace(UNSAFE_APK_NAME_REGEX, "_")
         return if (clean.endsWith(".apk", ignoreCase = true)) clean else "$clean.apk"
     }
 }

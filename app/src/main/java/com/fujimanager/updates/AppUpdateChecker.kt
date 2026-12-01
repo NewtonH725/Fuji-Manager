@@ -1,5 +1,6 @@
 package com.fujimanager.updates
 
+import androidx.compose.runtime.Immutable
 import com.fujimanager.BuildConfig
 import com.fujimanager.diagnostics.SessionLogBuffer
 import kotlinx.coroutines.CoroutineDispatcher
@@ -8,6 +9,7 @@ import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
 
+@Immutable
 data class ReleaseUpdateInfo(
     val tagName: String,
     val versionName: String,
@@ -329,10 +331,15 @@ class GitHubReleaseUpdateChecker(
     private val repoName: String = BuildConfig.GITHUB_REPO_NAME,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val logBuffer: SessionLogBuffer? = null,
+    private val isNetworkAvailable: () -> Boolean = { true },
     private val fetchLatestReleaseJson: (String) -> String? = ::defaultHttpGetJson
 ) : UpdateCheckGateway {
 
     override suspend fun checkForUpdate(currentVersionName: String): ReleaseUpdateInfo? {
+        if (!isNetworkAvailable()) {
+            logBuffer?.log("UPD", "Offline: skipping update check")
+            return null
+        }
         val url = "https://api.github.com/repos/$repoOwner/$repoName/releases/latest"
         return withContext(ioDispatcher) {
             val json = runCatching { fetchLatestReleaseJson(url) }

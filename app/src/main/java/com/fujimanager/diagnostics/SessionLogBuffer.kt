@@ -1,6 +1,7 @@
 package com.fujimanager.diagnostics
 
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import com.fujimanager.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -10,6 +11,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+@Immutable
 data class SessionLogEntry(
     val timestampMs: Long,
     val elapsedMs: Long,
@@ -84,6 +86,11 @@ class SessionLogBuffer(
         private val TIME_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT)
                 .withZone(ZoneId.systemDefault())
+
+        fun elapsedMsSince(startNs: Long): Long {
+            if (startNs == 0L) return 0L
+            return ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        }
 
         fun hexPreview(bytes: ByteArray?, maxBytes: Int = 8): String {
             if (bytes == null) return "<null>"

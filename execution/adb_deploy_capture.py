@@ -17,16 +17,15 @@ import sys
 import time
 from pathlib import Path
 
+from _doe_env import ROOT_DIR, TMP_DIR, build_android_env
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-TMP_DIR = ROOT_DIR / ".tmp"
+
 DEFAULT_APK = ROOT_DIR / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
 DEFAULT_LOG_PATH = TMP_DIR / "logcat_session.txt"
 COMPONENT_NAME = "com.fujimanager/.MainActivity"
 
 LOGCAT_FILTER_SPECS = [
     "FujiSocket:V",
-    "FujiBoundSocket:V",
     "FujiManager:V",
     "FujiJNI:V",
     "FujiUsbTransport:V",
@@ -40,28 +39,6 @@ LOGCAT_FILTER_SPECS = [
     "AndroidRuntime:E",
     "*:S",
 ]
-
-
-def load_dotenv(env_path: Path) -> dict[str, str]:
-    loaded: dict[str, str] = {}
-    if not env_path.exists():
-        return loaded
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ and val:
-            loaded[key] = val
-    return loaded
-
-
-def resolve_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.update(load_dotenv(ROOT_DIR / ".env"))
-    return env
 
 
 def resolve_adb_binary(env: dict[str, str]) -> str:
@@ -113,7 +90,7 @@ def main() -> int:
     parser.add_argument("--skip-launch", action="store_true", help="Salta am start MainActivity")
     args = parser.parse_args()
 
-    env = resolve_env()
+    env = build_android_env()
     serial = args.serial or env.get("ADB_SERIAL") or None
 
     try:
