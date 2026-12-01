@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fujifilm Vendor ID (0x04CB = 1227) + Still Image / PTP class (6) -->
+    <usb-device
+        class="6"
+        vendor-id="1227" />
+</resources>

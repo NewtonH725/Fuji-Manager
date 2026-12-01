@@ -1,0 +1,38 @@
+# DOE Framework (intermedi, segreti, credenziali)
+.tmp/
+.env
+.keystore/
+credentials.json
+token.json
+
+# Android / Gradle / NDK / CMake
+local.properties
+.gradle/
+build/
+**/build/
+app/.cxx/
+.cxx/
+.kotlin/
+.externalNativeBuild/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.jks
+*.keystore
+*.hprof
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/

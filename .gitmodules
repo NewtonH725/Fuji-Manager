@@ -1,0 +1,3 @@
+[submodule "app/src/main/cpp/third_party/libfuji"]
+	path = app/src/main/cpp/third_party/libfuji
+	url = https://github.com/petabyt/libfuji.git

@@ -1,0 +1,771 @@
+package com.fujimanager.ui
+
+import android.graphics.BitmapFactory
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.fujimanager.FujiManagerApp
+import com.fujimanager.nativeptp.NativeObjectInfo
+import com.fujimanager.session.CameraSessionController
+import com.fujimanager.session.SessionState
+import com.fujimanager.storage.DownloadFormat
+import com.fujimanager.storage.JpegLocalResizer
+import com.fujimanager.storage.MediaStoreSaver
+import com.fujimanager.storage.ThumbDiskCache
+import com.fujimanager.transport.TransportMode
+import com.fujimanager.transport.UsbCameraGateway
+import com.fujimanager.transport.UsbCameraInfo
+import com.fujimanager.updates.ReleaseUpdateInfo
+import com.fujimanager.updates.UpdateCheckGateway
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+
+enum class MediaFilter(val label: String) {
+    ALL("Tutti"),
+    JPEG("JPEG"),
+    RAF("RAW")
+}
+
+enum class JpegQualityMode(val label: String) {
+    RESIZED_3M("Ridotto 3M"),
+    FULL("Full-Res")
+}
+
+enum class ItemTransferStatus {
+    NONE,
+    OK,
+    ERR
+}
+
+data class BatchProgressUi(
+    val currentItemIndex: Int,
+    val totalItems: Int,
+    val filename: String,
+    val bytesTransferred: Long,
+    val totalBytes: Long
+)
+
+data class BatchSummaryUi(
+    val savedJpegCount: Int,
+    val savedRafCount: Int,
+    val errorCount: Int,
+    val cancelled: Boolean
+)
+
+data class GalleryUiState(
+    val sessionState: SessionState = SessionState.Idle,
+    val activeTransport: TransportMode? = null,
+    val attachedUsbCamera: UsbCameraInfo? = null,
+    val bondedCameraName: String? = null,
+    val bondedCameraMac: String? = null,
+    val allHandles: List<Int> = emptyList(),
+    val displayedHandles: List<Int> = emptyList(),
+    val objectInfoMap: Map<Int, NativeObjectInfo> = emptyMap(),
+    val activeFilter: MediaFilter = MediaFilter.ALL,
+    val isFilterIndexing: Boolean = false,
+    val indexedCount: Int = 0,
+    val selectedHandles: Set<Int> = emptySet(),
+    val selectedJpegCount: Int = 0,
+    val selectedRafCount: Int = 0,
+    val jpegQualityMode: JpegQualityMode = JpegQualityMode.RESIZED_3M,
+    val itemStatuses: Map<Int, ItemTransferStatus> = emptyMap(),
+    val batchProgress: BatchProgressUi? = null,
+    val batchSummary: BatchSummaryUi? = null,
+    val availableUpdate: ReleaseUpdateInfo? = null,
+    val updateStatusMessage: String? = null
+)
+
+/**
+ * Cache LRU in RAM (default 18 MiB) thread-safe e deterministica anche nei test JVM.
+ */
+internal class ThumbRamLruCache(
+    private val maxBytes: Int = DEFAULT_RAM_CACHE_BYTES
+) {
+    private val map = LinkedHashMap<Int, ImageBitmap>(64, 0.75f, true)
+    private var currentBytes = 0
+
+    @Synchronized
+    fun get(handle: Int): ImageBitmap? = map[handle]
+
+    @Synchronized
+    fun put(handle: Int, bitmap: ImageBitmap): List<Int> {
+        val size = estimateBytes(bitmap)
+        if (size > maxBytes) return emptyList()
+
+        map.remove(handle)?.let { prev ->
+            currentBytes = (currentBytes - estimateBytes(prev)).coerceAtLeast(0)
+        }
+        map[handle] = bitmap
+        currentBytes += size
+
+        val evicted = mutableListOf<Int>()
+        val iter = map.entries.iterator()
+        while (currentBytes > maxBytes && iter.hasNext()) {
+            val eldest = iter.next()
+            currentBytes = (currentBytes - estimateBytes(eldest.value)).coerceAtLeast(0)
+            evicted.add(eldest.key)
+            iter.remove()
+        }
+        return evicted
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        currentBytes = 0
+    }
+
+    private fun estimateBytes(bitmap: ImageBitmap): Int {
+        return (bitmap.width.coerceAtLeast(1) * bitmap.height.coerceAtLeast(1) * 4)
+            .coerceAtLeast(1024)
+    }
+
+    companion object {
+        const val DEFAULT_RAM_CACHE_BYTES = 18 * 1024 * 1024
+    }
+}
+
+class GalleryViewModel(
+    private val sessionController: CameraSessionController,
+    private val usbManager: UsbCameraGateway,
+    private val thumbDiskCache: ThumbDiskCache,
+    private val mediaStoreSaver: MediaStoreSaver,
+    private val jpegLocalResizer: JpegLocalResizer,
+    private val updateChecker: UpdateCheckGateway? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val decodeThumbnail: (ByteArray) -> ImageBitmap? = { bytes ->
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    }
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(GalleryUiState())
+    val uiState: StateFlow<GalleryUiState> = _uiState.asStateFlow()
+
+    private val _thumbnails = mutableStateMapOf<Int, ImageBitmap>()
+    val thumbnails: Map<Int, ImageBitmap> get() = _thumbnails
+
+    private val ramCache = ThumbRamLruCache()
+    private val unsupportedHandles = mutableSetOf<Int>()
+
+    private var connectionJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var filterIndexJob: Job? = null
+    private var batchJob: Job? = null
+
+    private var lastReadyTransport: TransportMode? = null
+    private var lastReadyHandles: List<Int> = emptyList()
+    private var currentBatchIndex = 0
+    private var currentBatchTotal = 0
+    private var updateCheckAttempted = false
+
+    init {
+        observeSessionState()
+        observeAttachedUsb()
+    }
+
+    private fun observeSessionState() {
+        viewModelScope.launch {
+            sessionController.state.collect { state ->
+                when (state) {
+                    is SessionState.Ready -> {
+                        val isNewList = state.objectHandles != lastReadyHandles ||
+                            state.transport != lastReadyTransport
+
+                        lastReadyTransport = state.transport
+                        lastReadyHandles = state.objectHandles
+
+                        if (isNewList) {
+                            unsupportedHandles.clear()
+                            ramCache.clear()
+                            _thumbnails.clear()
+                            _uiState.update { current ->
+                                current.copy(
+                                    sessionState = state,
+                                    activeTransport = state.transport,
+                                    allHandles = state.objectHandles,
+                                    displayedHandles = state.objectHandles,
+                                    objectInfoMap = emptyMap(),
+                                    selectedHandles = emptySet(),
+                                    selectedJpegCount = 0,
+                                    selectedRafCount = 0,
+                                    itemStatuses = emptyMap(),
+                                    isFilterIndexing = false,
+                                    indexedCount = 0
+                                )
+                            }
+                            if (_uiState.value.activeFilter != MediaFilter.ALL) {
+                                startFilterIndexing(_uiState.value.activeFilter)
+                            } else if (state.objectHandles.isNotEmpty()) {
+                                onVisibleRangeChanged(0, minOf(state.objectHandles.lastIndex, 11))
+                            }
+                        } else {
+                            _uiState.update { it.copy(sessionState = state, activeTransport = state.transport) }
+                        }
+                    }
+
+                    is SessionState.Transferring -> {
+                        _uiState.update { current ->
+                            val total = if (state.totalBytes > 0L) state.totalBytes else (current.batchProgress?.totalBytes ?: 0L)
+                            current.copy(
+                                sessionState = state,
+                                activeTransport = state.transport,
+                                batchProgress = if (currentBatchTotal > 0) {
+                                    BatchProgressUi(
+                                        currentItemIndex = currentBatchIndex,
+                                        totalItems = currentBatchTotal,
+                                        filename = state.filename,
+                                        bytesTransferred = state.bytesTransferred,
+                                        totalBytes = total
+                                    )
+                                } else {
+                                    current.batchProgress
+                                }
+                            )
+                        }
+                    }
+
+                    SessionState.Idle,
+                    is SessionState.Error -> {
+                        prefetchJob?.cancel()
+                        filterIndexJob?.cancel()
+                        lastReadyTransport = null
+                        lastReadyHandles = emptyList()
+                        unsupportedHandles.clear()
+                        ramCache.clear()
+                        _thumbnails.clear()
+                        _uiState.update { current ->
+                            current.copy(
+                                sessionState = state,
+                                activeTransport = null,
+                                allHandles = emptyList(),
+                                displayedHandles = emptyList(),
+                                objectInfoMap = emptyMap(),
+                                selectedHandles = emptySet(),
+                                selectedJpegCount = 0,
+                                selectedRafCount = 0,
+                                isFilterIndexing = false,
+                                indexedCount = 0,
+                                batchProgress = null
+                            )
+                        }
+                    }
+
+                    SessionState.BleConnecting,
+                    SessionState.BleWifiWake,
+                    SessionState.WifiJoining,
+                    SessionState.UsbConnecting,
+                    is SessionState.PtpHandshaking,
+                    SessionState.Disconnecting -> {
+                        _uiState.update { current ->
+                            val transport = when (state) {
+                                is SessionState.PtpHandshaking -> state.transport
+                                else -> current.activeTransport
+                            }
+                            current.copy(
+                                sessionState = state,
+                                activeTransport = transport
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeAttachedUsb() {
+        viewModelScope.launch {
+            usbManager.attachedCamera.collect { usbInfo ->
+                _uiState.update { it.copy(attachedUsbCamera = usbInfo) }
+            }
+        }
+    }
+
+    fun updateBondedCamera(name: String?, macAddress: String?) {
+        _uiState.update {
+            it.copy(
+                bondedCameraName = name,
+                bondedCameraMac = macAddress
+            )
+        }
+    }
+
+    fun connectUsb(deviceName: String? = _uiState.value.attachedUsbCamera?.deviceName) {
+        val target = deviceName ?: return
+        if (connectionJob?.isActive == true) return
+        _uiState.update { it.copy(batchSummary = null) }
+        connectionJob = viewModelScope.launch {
+            sessionController.connectUsb(target)
+        }
+    }
+
+    fun connectWifi(macAddress: String? = _uiState.value.bondedCameraMac) {
+        val targetMac = macAddress ?: return
+        if (connectionJob?.isActive == true) return
+        _uiState.update { it.copy(batchSummary = null) }
+        connectionJob = viewModelScope.launch {
+            val resize = _uiState.value.jpegQualityMode == JpegQualityMode.RESIZED_3M
+            sessionController.connectWifi(targetMac, resizeForMobile = resize)
+        }
+    }
+
+    fun disconnect() {
+        cancelBatchDownload()
+        prefetchJob?.cancel()
+        filterIndexJob?.cancel()
+        connectionJob?.cancel()
+        viewModelScope.launch {
+            sessionController.disconnect()
+        }
+    }
+
+    fun setFilter(filter: MediaFilter) {
+        _uiState.update { it.copy(activeFilter = filter) }
+        recomputeDisplayedHandles()
+        if (filter == MediaFilter.ALL) {
+            filterIndexJob?.cancel()
+            _uiState.update { it.copy(isFilterIndexing = false) }
+        } else {
+            startFilterIndexing(filter)
+        }
+    }
+
+    fun setJpegQualityMode(mode: JpegQualityMode) {
+        _uiState.update { it.copy(jpegQualityMode = mode) }
+    }
+
+    fun toggleSelection(handle: Int) {
+        if (_uiState.value.batchProgress != null) return
+        val wasSelected = handle in _uiState.value.selectedHandles
+        val updatedSelection = _uiState.value.selectedHandles.toMutableSet().apply {
+            if (wasSelected) remove(handle) else add(handle)
+        }
+        updateSelectionState(updatedSelection)
+
+        if (!wasSelected && !_uiState.value.objectInfoMap.containsKey(handle)) {
+            viewModelScope.launch {
+                val info = sessionController.fetchObjectInfo(handle) ?: return@launch
+                applyObjectInfo(handle, info)
+            }
+        }
+    }
+
+    fun clearSelection() {
+        updateSelectionState(emptySet())
+    }
+
+    fun dismissBatchSummary() {
+        _uiState.update { it.copy(batchSummary = null) }
+    }
+
+    fun checkForAppUpdates(ignoredTag: String? = null, force: Boolean = false) {
+        val checker = updateChecker ?: return
+        if (updateCheckAttempted && !force) return
+        updateCheckAttempted = true
+        viewModelScope.launch {
+            val found = checker.checkForUpdate()
+            if (found != null && found.tagName != ignoredTag) {
+                _uiState.update { it.copy(availableUpdate = found) }
+            }
+        }
+    }
+
+    fun dismissAvailableUpdate() {
+        _uiState.update { it.copy(availableUpdate = null) }
+    }
+
+    fun onUpdateDownloadEnqueued(startedViaDownloadManager: Boolean, assetName: String?) {
+        val message = if (startedViaDownloadManager) {
+            "Download di ${assetName ?: "FujiManager"} avviato in Download. Tocca la notifica di sistema al termine per installarlo."
+        } else {
+            "Pagina release aperta nel browser per scaricare l'aggiornamento."
+        }
+        _uiState.update {
+            it.copy(
+                availableUpdate = null,
+                updateStatusMessage = message
+            )
+        }
+    }
+
+    fun dismissUpdateStatusMessage() {
+        _uiState.update { it.copy(updateStatusMessage = null) }
+    }
+
+    fun onVisibleRangeChanged(firstVisibleIndex: Int, lastVisibleIndex: Int) {
+        val handles = _uiState.value.displayedHandles
+        if (handles.isEmpty()) return
+        if (_uiState.value.batchProgress != null || sessionController.isTransferActive) return
+
+        val orderedHandles = computePrefetchOrder(
+            handles = handles,
+            firstVisible = firstVisibleIndex,
+            lastVisible = lastVisibleIndex,
+            aheadCount = PREFETCH_AHEAD_COUNT,
+            behindCount = PREFETCH_BEHIND_COUNT
+        )
+
+        prefetchJob?.cancel()
+        prefetchJob = viewModelScope.launch {
+            for (handle in orderedHandles) {
+                if (sessionController.isTransferActive) break
+                if (ramCache.get(handle) != null) continue
+
+                val info = _uiState.value.objectInfoMap[handle]
+                    ?: sessionController.fetchObjectInfo(handle)?.also { fetched ->
+                        applyObjectInfo(handle, fetched)
+                    }
+                    ?: continue
+
+                if (!info.isSupportedPhoto) continue
+
+                val diskKey = ThumbDiskCache.buildKey(
+                    cameraId = STABLE_CAMERA_ID,
+                    filename = info.filename,
+                    captureDate = info.captureDate,
+                    fileSize = info.compressedSize
+                )
+
+                var thumbBytes = thumbDiskCache.get(diskKey)
+                if (thumbBytes == null) {
+                    if (sessionController.isTransferActive) break
+                    thumbBytes = sessionController.fetchThumb(handle)
+                    if (thumbBytes != null && thumbBytes.isNotEmpty()) {
+                        thumbDiskCache.put(diskKey, thumbBytes)
+                    }
+                }
+
+                if (thumbBytes != null && thumbBytes.isNotEmpty()) {
+                    val bitmap = withContext(ioDispatcher) {
+                        decodeThumbnail(thumbBytes)
+                    }
+                    if (bitmap != null) {
+                        val evicted = ramCache.put(handle, bitmap)
+                        for (oldHandle in evicted) {
+                            _thumbnails.remove(oldHandle)
+                        }
+                        _thumbnails[handle] = bitmap
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadSelected() {
+        val snapshot = _uiState.value
+        if (snapshot.selectedHandles.isEmpty() || batchJob?.isActive == true) return
+        val transport = snapshot.activeTransport ?: return
+
+        val handlesToDownload = snapshot.displayedHandles.filter { it in snapshot.selectedHandles }
+            .ifEmpty { snapshot.selectedHandles.toList() }
+
+        prefetchJob?.cancel()
+        filterIndexJob?.cancel()
+
+        batchJob = viewModelScope.launch {
+            var savedJpeg = 0
+            var savedRaf = 0
+            var errorCount = 0
+            var cancelled = false
+            val resizePreference = _uiState.value.jpegQualityMode == JpegQualityMode.RESIZED_3M
+
+            currentBatchTotal = handlesToDownload.size
+            try {
+                for ((idx, handle) in handlesToDownload.withIndex()) {
+                    currentBatchIndex = idx + 1
+                    val cachedInfo = _uiState.value.objectInfoMap[handle]
+
+                    var resolvedInfo = sessionController.prepareDownloadObjectInfo(
+                        objectHandle = handle,
+                        isRaf = cachedInfo?.isRaf == true,
+                        resizeJpegTo3M = resizePreference
+                    ) ?: cachedInfo
+
+                    if (resolvedInfo == null) {
+                        markItemStatus(handle, ItemTransferStatus.ERR)
+                        errorCount++
+                        continue
+                    }
+
+                    // Se lo scatto non era ancora indicizzato ed è un RAF su Wi-Fi,
+                    // assicura resize=false prima di leggere compressedSize reale.
+                    if (cachedInfo == null &&
+                        resolvedInfo.isRaf &&
+                        resizePreference &&
+                        transport is TransportMode.WifiBle
+                    ) {
+                        resolvedInfo = sessionController.prepareDownloadObjectInfo(
+                            objectHandle = handle,
+                            isRaf = true,
+                            resizeJpegTo3M = false
+                        ) ?: resolvedInfo
+                    }
+
+                    applyObjectInfo(handle, resolvedInfo)
+
+                    val isRaf = resolvedInfo.isRaf
+                    val format = when {
+                        isRaf -> DownloadFormat.RAF
+                        resizePreference -> DownloadFormat.JPEG_RESIZED
+                        else -> DownloadFormat.JPEG_FULL
+                    }
+                    val captureMs = MediaStoreSaver.parsePtpCaptureDateMillis(resolvedInfo.captureDate)
+                    val filename = resolvedInfo.filename
+
+                    _uiState.update {
+                        it.copy(
+                            batchProgress = BatchProgressUi(
+                                currentItemIndex = currentBatchIndex,
+                                totalItems = currentBatchTotal,
+                                filename = filename,
+                                bytesTransferred = 0L,
+                                totalBytes = resolvedInfo.compressedSize
+                            )
+                        )
+                    }
+
+                    try {
+                        if (transport is TransportMode.UsbOtg && format == DownloadFormat.JPEG_RESIZED) {
+                            jpegLocalResizer.resizeAndSave(
+                                filename = filename,
+                                captureDateMillis = captureMs
+                            ) { out ->
+                                sessionController.downloadObject(
+                                    objectHandle = handle,
+                                    filename = filename,
+                                    isRaf = false,
+                                    resizeJpegTo3M = false,
+                                    expectedSize = resolvedInfo.compressedSize,
+                                    output = out
+                                )
+                            }
+                        } else {
+                            val expectedSizeForValidation = if (format == DownloadFormat.JPEG_RESIZED) {
+                                0L
+                            } else {
+                                resolvedInfo.compressedSize
+                            }
+                            mediaStoreSaver.savePhotoAtomically(
+                                filename = filename,
+                                format = format,
+                                expectedSize = expectedSizeForValidation,
+                                captureDateMillis = captureMs
+                            ) { out ->
+                                sessionController.downloadObject(
+                                    objectHandle = handle,
+                                    filename = filename,
+                                    isRaf = isRaf,
+                                    resizeJpegTo3M = (format == DownloadFormat.JPEG_RESIZED),
+                                    expectedSize = resolvedInfo.compressedSize,
+                                    output = out
+                                )
+                            }
+                        }
+
+                        markItemStatus(handle, ItemTransferStatus.OK)
+                        updateSelectionState(_uiState.value.selectedHandles - handle)
+                        if (isRaf) savedRaf++ else savedJpeg++
+                    } catch (ce: CancellationException) {
+                        cancelled = true
+                        throw ce
+                    } catch (_: IOException) {
+                        markItemStatus(handle, ItemTransferStatus.ERR)
+                        errorCount++
+                        if (sessionController.state.value is SessionState.Idle ||
+                            sessionController.state.value is SessionState.Error
+                        ) {
+                            break
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                cancelled = true
+            } finally {
+                currentBatchIndex = 0
+                currentBatchTotal = 0
+                _uiState.update {
+                    it.copy(
+                        batchProgress = null,
+                        batchSummary = BatchSummaryUi(
+                            savedJpegCount = savedJpeg,
+                            savedRafCount = savedRaf,
+                            errorCount = errorCount,
+                            cancelled = cancelled
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelBatchDownload() {
+        sessionController.cancelActiveTransfer()
+        batchJob?.cancel()
+    }
+
+    private fun startFilterIndexing(targetFilter: MediaFilter) {
+        filterIndexJob?.cancel()
+        val handlesToInspect = _uiState.value.allHandles.filter {
+            !_uiState.value.objectInfoMap.containsKey(it) && it !in unsupportedHandles
+        }
+        if (handlesToInspect.isEmpty()) {
+            _uiState.update { it.copy(isFilterIndexing = false) }
+            recomputeDisplayedHandles()
+            return
+        }
+
+        _uiState.update { it.copy(isFilterIndexing = true) }
+        filterIndexJob = viewModelScope.launch {
+            try {
+                for (handle in handlesToInspect) {
+                    if (_uiState.value.activeFilter != targetFilter) break
+                    if (sessionController.isTransferActive) break
+
+                    val info = sessionController.fetchObjectInfo(handle)
+                    if (info != null) {
+                        applyObjectInfo(handle, info)
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isFilterIndexing = false) }
+            }
+        }
+    }
+
+    private fun applyObjectInfo(handle: Int, info: NativeObjectInfo) {
+        if (!info.isSupportedPhoto) {
+            unsupportedHandles.add(handle)
+        }
+        _uiState.update { current ->
+            val updatedMap = current.objectInfoMap + (handle to info)
+            val filtered = filterHandles(current.allHandles, updatedMap, current.activeFilter, unsupportedHandles)
+            val (jpegs, rafs) = countSelectedTypes(current.selectedHandles, updatedMap)
+            current.copy(
+                objectInfoMap = updatedMap,
+                displayedHandles = filtered,
+                indexedCount = updatedMap.size,
+                selectedJpegCount = jpegs,
+                selectedRafCount = rafs
+            )
+        }
+    }
+
+    private fun recomputeDisplayedHandles() {
+        _uiState.update { current ->
+            val filtered = filterHandles(
+                allHandles = current.allHandles,
+                infoMap = current.objectInfoMap,
+                filter = current.activeFilter,
+                unsupported = unsupportedHandles
+            )
+            current.copy(displayedHandles = filtered)
+        }
+    }
+
+    private fun updateSelectionState(newSelection: Set<Int>) {
+        _uiState.update { current ->
+            val (jpegs, rafs) = countSelectedTypes(newSelection, current.objectInfoMap)
+            current.copy(
+                selectedHandles = newSelection,
+                selectedJpegCount = jpegs,
+                selectedRafCount = rafs
+            )
+        }
+    }
+
+    private fun markItemStatus(handle: Int, status: ItemTransferStatus) {
+        _uiState.update { current ->
+            current.copy(itemStatuses = current.itemStatuses + (handle to status))
+        }
+    }
+
+    companion object {
+        const val PREFETCH_AHEAD_COUNT = 18
+        const val PREFETCH_BEHIND_COUNT = 6
+        private const val STABLE_CAMERA_ID = "FUJIFILM_X-T5"
+
+        fun computePrefetchOrder(
+            handles: List<Int>,
+            firstVisible: Int,
+            lastVisible: Int,
+            aheadCount: Int = PREFETCH_AHEAD_COUNT,
+            behindCount: Int = PREFETCH_BEHIND_COUNT
+        ): List<Int> {
+            if (handles.isEmpty()) return emptyList()
+            val first = firstVisible.coerceIn(0, handles.lastIndex)
+            val last = lastVisible.coerceIn(first, handles.lastIndex)
+
+            val result = ArrayList<Int>((last - first + 1) + aheadCount + behindCount)
+            for (i in first..last) {
+                result.add(handles[i])
+            }
+            val aheadEnd = minOf(handles.lastIndex, last + aheadCount)
+            for (i in (last + 1)..aheadEnd) {
+                result.add(handles[i])
+            }
+            val behindStart = maxOf(0, first - behindCount)
+            for (i in (first - 1) downTo behindStart) {
+                result.add(handles[i])
+            }
+            return result
+        }
+
+        private fun filterHandles(
+            allHandles: List<Int>,
+            infoMap: Map<Int, NativeObjectInfo>,
+            filter: MediaFilter,
+            unsupported: Set<Int>
+        ): List<Int> {
+            return when (filter) {
+                MediaFilter.ALL -> allHandles.filter { it !in unsupported }
+                MediaFilter.JPEG -> allHandles.filter { infoMap[it]?.isJpeg == true }
+                MediaFilter.RAF -> allHandles.filter { infoMap[it]?.isRaf == true }
+            }
+        }
+
+        private fun countSelectedTypes(
+            selected: Set<Int>,
+            infoMap: Map<Int, NativeObjectInfo>
+        ): Pair<Int, Int> {
+            var jpegs = 0
+            var rafs = 0
+            for (h in selected) {
+                val info = infoMap[h]
+                if (info?.isRaf == true) {
+                    rafs++
+                } else {
+                    // Considera JPEG finché i metadati non indicano diversamente,
+                    // evitando sfarfallii dell'opzione qualità al tocco.
+                    jpegs++
+                }
+            }
+            return jpegs to rafs
+        }
+
+        fun provideFactory(app: FujiManagerApp): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return GalleryViewModel(
+                        sessionController = app.sessionController,
+                        usbManager = app.usbManager,
+                        thumbDiskCache = app.thumbDiskCache,
+                        mediaStoreSaver = app.mediaStoreSaver,
+                        jpegLocalResizer = app.jpegLocalResizer,
+                        updateChecker = app.updateChecker
+                    ) as T
+                }
+            }
+    }
+}
