@@ -84,6 +84,7 @@ class CameraSessionControllerTest {
 
         assertEquals(1, fakeBle.wakeCalls)
         assertEquals(1, fakeWifi.joinCalls)
+        assertEquals(true, fakeWifi.lastIsHidden)
         assertEquals(2, fakeNative.connectIpCalls)
         assertEquals(1, fakeNative.openSessionCalls)
         assertEquals(false, fakeNative.lastOpenIsUsbMode)
@@ -254,6 +255,19 @@ class CameraSessionControllerTest {
         assertTrue(fakeNative.setResizeCalls.isEmpty())
     }
 
+    @Test
+    fun wifiTcpFailureWithActiveVpnIncludesVpnHint() = runBlocking {
+        fakeWifi.vpnActive = true
+        fakeNative.failConnectIpAttempts = 10
+
+        controller.connectWifi(cameraMacAddress = "AA:BB:CC:DD:EE:FF", resizeForMobile = true)
+
+        val error = controller.state.value as SessionState.Error
+        assertTrue(error.message.contains("VPN", ignoreCase = true))
+        assertEquals(1, fakeWifi.releaseCalls)
+        assertEquals(1, fakeBle.closeCalls)
+    }
+
     private class FakeBleWakeGateway : BleWakeGateway {
         var wakeCalls = 0
         var closeCalls = 0
@@ -275,14 +289,21 @@ class CameraSessionControllerTest {
     private class FakeWifiApGateway : WifiApGateway {
         var joinCalls = 0
         var releaseCalls = 0
+        var lastIsHidden: Boolean? = null
+        var vpnActive: Boolean = false
+
+        override val isVpnActive: Boolean
+            get() = vpnActive
 
         override suspend fun joinCameraAp(
             ssid: String,
             passphrase: String?,
             bssid: String?,
+            isHidden: Boolean,
             onNetworkLost: () -> Unit
         ): BoundWifiSession {
             joinCalls++
+            lastIsHidden = isHidden
             return BoundWifiSession(networkHandle = 42L, ssid = ssid)
         }
 

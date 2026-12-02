@@ -26,7 +26,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.fujimanager.diagnostics.SessionLogEntry
 import com.fujimanager.transport.TransportMode
 import com.fujimanager.ui.BondedBluetoothCamera
 import com.fujimanager.ui.CameraPickerScreen
@@ -51,11 +50,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             FujiManagerTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                val debugLogs: List<SessionLogEntry> by if (BuildConfig.DEBUG) {
-                    app.sessionLogBuffer.entries.collectAsStateWithLifecycle()
-                } else {
-                    remember { mutableStateOf(emptyList()) }
-                }
                 var hasBlePerms by remember { mutableStateOf(hasBluetoothPermissions(this)) }
                 var bondedCameras by remember { mutableStateOf(emptyList<BondedBluetoothCamera>()) }
                 var showCameraPicker by remember { mutableStateOf(false) }
@@ -149,7 +143,7 @@ class MainActivity : ComponentActivity() {
                         onVisibleRangeChanged = { first, last ->
                             viewModel.onVisibleRangeChanged(first, last)
                         },
-                        debugLogEntries = debugLogs,
+                        logEntriesFlow = app.sessionLogBuffer.entries,
                         onClearDebugLogs = { app.sessionLogBuffer.clear() },
                         onDownloadUpdate = { update ->
                             val enqueued = AppUpdateDownloader.startDownload(this@MainActivity, update)

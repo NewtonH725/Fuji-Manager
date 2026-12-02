@@ -89,6 +89,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val EmptyBatchProgressFlow: StateFlow<BatchProgressUi?> = MutableStateFlow(null)
+private val EmptyLogEntriesFlow: StateFlow<List<SessionLogEntry>> = MutableStateFlow(emptyList())
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,7 +116,8 @@ fun GalleryScreen(
     onIgnoreUpdateVersion: (ReleaseUpdateInfo) -> Unit = {},
     onDismissUpdate: () -> Unit = {},
     onDismissUpdateStatus: () -> Unit = {},
-    batchProgressFlow: StateFlow<BatchProgressUi?> = EmptyBatchProgressFlow
+    batchProgressFlow: StateFlow<BatchProgressUi?> = EmptyBatchProgressFlow,
+    logEntriesFlow: StateFlow<List<SessionLogEntry>> = EmptyLogEntriesFlow
 ) {
     val isDisconnected = uiState.sessionState is SessionState.Idle ||
         uiState.sessionState is SessionState.Error
@@ -253,7 +255,8 @@ fun GalleryScreen(
                 hasWirelessReady = hasWirelessReady && uiState.bondedCameraMac != null,
                 onRetryWifi = onConnectWifi,
                 onRetryUsb = onConnectUsb,
-                onConfigureWireless = onConfigureWireless
+                onConfigureWireless = onConfigureWireless,
+                onShowLogs = { showDebugSheet = true }
             )
 
             uiState.availableUpdate?.let { update ->
@@ -337,9 +340,11 @@ fun GalleryScreen(
         }
     }
 
-    if (BuildConfig.DEBUG && showDebugSheet) {
+    if (showDebugSheet) {
+        val collectedLogs by logEntriesFlow.collectAsStateWithLifecycle()
+        val sheetEntries = if (logEntriesFlow === EmptyLogEntriesFlow) debugLogEntries else collectedLogs
         DebugDiagnosticsSheet(
-            entries = debugLogEntries,
+            entries = sheetEntries,
             onClear = onClearDebugLogs,
             onDismiss = { showDebugSheet = false }
         )
@@ -576,7 +581,8 @@ private fun ConnectionBanner(
     hasWirelessReady: Boolean,
     onRetryWifi: () -> Unit,
     onRetryUsb: () -> Unit,
-    onConfigureWireless: () -> Unit
+    onConfigureWireless: () -> Unit,
+    onShowLogs: () -> Unit
 ) {
     val intermediateMessage = when (sessionState) {
         SessionState.BleConnecting -> "Connessione BLE alla Fujifilm X-T5…"
@@ -633,20 +639,30 @@ private fun ConnectionBanner(
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                TextButton(
-                    onClick = {
-                        when {
-                            sessionState.transport is TransportMode.UsbOtg && attachedUsbAvailable -> onRetryUsb()
-                            hasWirelessReady -> onRetryWifi()
-                            else -> onConfigureWireless()
-                        }
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                ) {
-                    Text("Riprova", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.width(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(
+                        onClick = onShowLogs,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    ) {
+                        Text("Log")
+                    }
+                    TextButton(
+                        onClick = {
+                            when {
+                                sessionState.transport is TransportMode.UsbOtg && attachedUsbAvailable -> onRetryUsb()
+                                hasWirelessReady -> onRetryWifi()
+                                else -> onConfigureWireless()
+                            }
+                        },
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    ) {
+                        Text("Riprova", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -1131,7 +1147,7 @@ private fun DebugDiagnosticsSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Diagnostica DEBUG (${entries.size}/300)",
+                        text = "Log sessione (${entries.size}/300)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )

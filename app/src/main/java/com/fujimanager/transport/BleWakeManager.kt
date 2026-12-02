@@ -16,12 +16,17 @@ import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.fujimanager.diagnostics.SessionLogBuffer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -47,6 +52,7 @@ class BleWakeManager(
     private val appContext = context.applicationContext
     private val opMutex = Mutex()
     private val gattRef = AtomicReference<BluetoothGatt?>(null)
+    private val gattConnected = AtomicBoolean(false)
 
     @Volatile
     private var gattConnectStartNs: Long = 0L
@@ -75,26 +81,41 @@ class BleWakeManager(
     @Volatile
     private var latestPassphrase: String? = null
 
+    @Volatile
+    private var apStartingSeen: Boolean = false
+
+    @Volatile
+    private var timeSyncRequested: Boolean = false
+
+    @Volatile
+    private var passwordCharacteristicReadable: Boolean = false
+
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val elapsedMs = SessionLogBuffer.elapsedMsSince(gattConnectStartNs)
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                gattConnected.set(false)
                 logBuffer?.log("BLE", "onConnectionStateChange error status=$status newState=$newState (${elapsedMs}ms)")
-                val err = IOException("GATT connection failed (status=$status, newState=$newState)")
+                val err = IOException("Connessione BLE GATT fallita (status=$status, newState=$newState)")
                 connectDeferred?.completeExceptionally(err)
                 servicesDeferred?.completeExceptionally(err)
+                readDeferred?.completeExceptionally(err)
+                writeDeferred?.completeExceptionally(err)
+                descriptorWriteDeferred?.completeExceptionally(err)
                 apReadyDeferred?.completeExceptionally(err)
                 return
             }
 
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                gattConnected.set(true)
                 Log.d(TAG, "GATT connected to ${gatt.device.address}")
                 logBuffer?.log("BLE", "GATT connected to ${gatt.device.address} in ${elapsedMs}ms")
                 connectDeferred?.complete(gatt)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                gattConnected.set(false)
                 logBuffer?.log("BLE", "GATT disconnected (status=$status, after ${elapsedMs}ms)")
-                val err = IOException("GATT disconnected unexpectedly")
+                val err = IOException("Connessione BLE GATT interrotta dalla fotocamera")
                 connectDeferred?.completeExceptionally(err)
                 servicesDeferred?.completeExceptionally(err)
                 readDeferred?.completeExceptionally(err)
@@ -222,17 +243,33 @@ class BleWakeManager(
                 }
             }
             FujiBleProtocol.CHR_WIFI_PASSWORD_UUID -> {
-                val parsed = FujiBleProtocol.parseCredentialString(value)
+                passwordCharacteristicReadable = true
+                val parsed = FujiBleProtocol.parsePassphraseString(value)
                 if (parsed.isNotEmpty()) {
                     latestPassphrase = parsed
                 }
             }
             FujiBleProtocol.CHR_WIFI_AP_STATE_IND_UUID -> {
                 Log.d(TAG, "AP state indication: ${value.joinToString(" ") { "%02x".format(it) }}")
+                if (FujiBleProtocol.isApStartingIndication(value)) {
+                    apStartingSeen = true
+                    logBuffer?.log("BLE", "AP starting indication (0x02) received")
+                }
                 if (FujiBleProtocol.isApReadyIndication(value)) {
-                    logBuffer?.log("BLE", "AP ready indication received")
+                    logBuffer?.log("BLE", "AP ready indication (0x01) received")
                     apReadyDeferred?.complete(Unit)
                 }
+            }
+            FujiBleProtocol.CHR_WIFI_READY_STATUS_UUID -> {
+                if (FujiBleProtocol.isApReadyIndication(value)) {
+                    logBuffer?.log("BLE", "WIFI_READY_STATUS (0x01) notification received")
+                    apReadyDeferred?.complete(Unit)
+                }
+            }
+            FujiBleProtocol.CHR_NOT1_UUID -> {
+                timeSyncRequested = true
+                val configured = FujiBleProtocol.isBleConfiguredNotification(value)
+                logBuffer?.log("BLE", "CHR_NOT1 notification received (configured=$configured)")
             }
         }
     }
@@ -247,6 +284,9 @@ class BleWakeManager(
 
         latestSsid = null
         latestPassphrase = null
+        apStartingSeen = false
+        timeSyncRequested = false
+        passwordCharacteristicReadable = false
 
         val btManager = appContext.getSystemService(BluetoothManager::class.java)
             ?: throw IOException("BluetoothManager non disponibile")
@@ -261,7 +301,7 @@ class BleWakeManager(
         val connDef = CompletableDeferred<BluetoothGatt>()
         connectDeferred = connDef
         gattConnectStartNs = System.nanoTime()
-        logBuffer?.log("BLE", "connectGatt(mac=$cameraMacAddress, TRANSPORT_LE)")
+        logBuffer?.log("BLE", "connectGatt(mac=$cameraMacAddress, TRANSPORT_LE, bondState=${device.bondState})")
 
         val gatt = device.connectGatt(
             appContext,
@@ -285,30 +325,40 @@ class BleWakeManager(
             withTimeout(GATT_OP_TIMEOUT_MS) {
                 svcDef.await()
             }
-            logBuffer?.log("BLE", "Service discovery completed in ${SessionLogBuffer.elapsedMsSince(svcStartNs)}ms")
+            val servicePrefixes = gatt.services.joinToString(",") { it.uuid.toString().substring(0, 8) }
+            logBuffer?.log(
+                "BLE",
+                "Service discovery completed in ${SessionLogBuffer.elapsedMsSince(svcStartNs)}ms (${gatt.services.size}: $servicePrefixes)"
+            )
 
             onWakeStarted()
 
-            performSecureHandshakeIfPresent(gatt)
+            val isXAppMode = performHandshake(gatt)
 
-            // Abilita notifiche/indicazioni CCCD su stato AP e SSID
-            findCharacteristic(gatt, FujiBleProtocol.SVC_CONF_UUID, FujiBleProtocol.CHR_WIFI_AP_STATE_IND_UUID)
-                ?.let { enableCccd(gatt, it) }
-            findCharacteristic(gatt, FujiBleProtocol.SVC_NOTX_UUID, FujiBleProtocol.CHR_WIFI_SSID_UUID)
-                ?.let { enableCccd(gatt, it) }
-
-            // Legge credenziali iniziali esposte da NOTX_SVC_UUID
+            // Legge credenziali iniziali esposte da NOTX_SVC_UUID prima di sottoscriversi
             readCredentialPair(gatt)
 
-            // Rilascia eventuale shutter bloccato e invia trigger Wi-Fi come in libfuji/bluetooth.c
+            // Sottoscrive in ordine le caratteristiche GATT XApp (bluetooth.c / FujifilmSecure.cpp)
+            subscribeXAppCharacteristics(gatt)
+
+            // Configura intervallo geotag e sincronizzazione orario se richiesti dal firmware X-T5
+            configurePostSubscriptionXAppState(gatt, isXAppMode)
+
+            // Rilascia eventuale shutter bloccato e attende 1000 ms come in libfuji/bluetooth.c:337-344
             findCharacteristic(gatt, FujiBleProtocol.SVC_SHUTTER_UUID, FujiBleProtocol.CHR_SHUTTER_UUID)
                 ?.let { shutterChr ->
-                    writeCharacteristic(gatt, shutterChr, FujiBleProtocol.SHUTTER_CMD_PREFIX)
-                    writeCharacteristic(gatt, shutterChr, FujiBleProtocol.SHUTTER_RELEASE_PAYLOAD)
+                    runCatching {
+                        writeCharacteristic(gatt, shutterChr, FujiBleProtocol.SHUTTER_CMD_PREFIX)
+                        writeCharacteristic(gatt, shutterChr, FujiBleProtocol.SHUTTER_RELEASE_PAYLOAD)
+                    }.onFailure { err ->
+                        logBuffer?.log("BLE", "Optional shutter release warning: ${err.message}")
+                    }
                 }
+            delay(PRE_WIFI_TRIGGER_DELAY_MS)
 
             val apReady = CompletableDeferred<Unit>()
             apReadyDeferred = apReady
+            apStartingSeen = false
 
             val triggerChr = findCharacteristic(
                 gatt,
@@ -316,46 +366,35 @@ class BleWakeManager(
                 FujiBleProtocol.CHR_WIFI_TRIGGER_UUID
             ) ?: throw IOException("Caratteristica CHR_WIFI_TRIGGER non trovata sulla X-T5")
 
-            writeCharacteristic(gatt, triggerChr, FujiBleProtocol.WIFI_TRIGGER_XAPP_PAYLOAD)
-
-            // Attende conferma attivazione AP tramite indicazione o lettura stato
-            val readyByIndication = runCatching {
-                withTimeout(WIFI_WAKE_TIMEOUT_MS) {
-                    apReady.await()
-                    true
-                }
-            }.getOrDefault(false)
-
-            if (!readyByIndication) {
-                val statusChr = findCharacteristic(
-                    gatt,
-                    FujiBleProtocol.SVC_NOTX_UUID,
-                    FujiBleProtocol.CHR_WIFI_READY_STATUS_UUID
-                )
-                if (statusChr != null) {
-                    val statusBytes = runCatching { readCharacteristic(gatt, statusChr) }.getOrNull()
-                    if (statusBytes != null && statusBytes.isNotEmpty() && statusBytes[0] != 0x01.toByte()) {
-                        throw IOException("Fotocamera occupata: impossibile avviare Wi-Fi (status=${statusBytes[0]})")
-                    }
-                }
+            val triggerPayload = if (isXAppMode) {
+                FujiBleProtocol.WIFI_TRIGGER_XAPP_PAYLOAD
+            } else {
+                FujiBleProtocol.WIFI_TRIGGER_LEGACY_PAYLOAD
             }
+            writeCharacteristic(gatt, triggerChr, triggerPayload)
 
-            // Rilegge SSID/passphrase nel caso la fotocamera li popoli dopo il trigger
-            if (latestSsid.isNullOrBlank()) {
-                readCredentialPair(gatt)
-            }
+            waitForApActivation(gatt, apReady)
+
+            // Rilegge sempre SSID e passphrase dopo l'attivazione AP per cogliere valori aggiornati
+            readCredentialPair(gatt)
+
+            // Breve assestamento radio 802.11 prima di lanciare WifiNetworkSpecifier
+            delay(POST_AP_READY_SETTLE_MS)
 
             val ssid = latestSsid?.takeIf { it.isNotBlank() }
                 ?: throw IOException("SSID Wi-Fi non esposto via BLE dalla fotocamera")
+            val passphrase = latestPassphrase?.takeIf { it.isNotEmpty() }
+            val isHidden = isXAppMode && (passwordCharacteristicReadable || passphrase != null)
 
             logBuffer?.log(
                 "BLE",
-                "Wi-Fi wake OK: ssid='$ssid' hasPass=${!latestPassphrase.isNullOrEmpty()}"
+                "Wi-Fi wake OK: ssid='$ssid' hasPass=${passphrase != null} isHidden=$isHidden xapp=$isXAppMode"
             )
             return CameraWifiCredentials(
                 ssid = ssid,
-                passphrase = latestPassphrase?.takeIf { it.isNotBlank() },
-                bssid = null
+                passphrase = passphrase,
+                bssid = null,
+                isHidden = isHidden
             )
         } catch (t: Throwable) {
             logBuffer?.log("BLE", "wakeCameraWifi failed: ${t.message}")
@@ -366,6 +405,7 @@ class BleWakeManager(
 
     @SuppressLint("MissingPermission")
     override fun close() {
+        gattConnected.set(false)
         connectDeferred?.cancel()
         servicesDeferred?.cancel()
         readDeferred?.cancel()
@@ -378,20 +418,36 @@ class BleWakeManager(
         runCatching { gatt.close() }
     }
 
-    private suspend fun performSecureHandshakeIfPresent(gatt: BluetoothGatt) {
-        // TODO_VERIFY_WITH_BTSNOOP: su dispositivo già bondato X-T5 verificare se
-        // CHR_SECURE_STATUS_UUID e CHR_IDEN_UUID richiedono scrittura prima del trigger.
+    private suspend fun performHandshake(gatt: BluetoothGatt): Boolean {
         val secureStatus = findCharacteristic(
             gatt,
             FujiBleProtocol.SVC_SECURE_PAIR_UUID,
             FujiBleProtocol.CHR_SECURE_STATUS_UUID
         )
+        val isXAppMode = secureStatus != null
         if (secureStatus != null) {
-            val status = runCatching { readCharacteristic(gatt, secureStatus) }.getOrNull()
-            if (status != null && status.size >= 4) {
-                val ack = status.copyOf()
-                ack[3] = FujiBleProtocol.SECURE_STATUS_ACK_BYTE
-                runCatching { writeCharacteristic(gatt, secureStatus, ack) }
+            val status = try {
+                readCharacteristic(gatt, secureStatus)
+            } catch (t: Throwable) {
+                throw IOException(
+                    "Autenticazione BLE con X-T5 fallita (lettura stato): riassocia la fotocamera dal menu Bluetooth",
+                    t
+                )
+            }
+            if (status.size < 4) {
+                throw IOException(
+                    "Autenticazione BLE con X-T5 fallita (risposta non valida da ${status.size}B): riassocia la fotocamera dal menu Bluetooth"
+                )
+            }
+            val ack = status.copyOf()
+            ack[3] = FujiBleProtocol.SECURE_STATUS_ACK_BYTE
+            try {
+                writeCharacteristic(gatt, secureStatus, ack)
+            } catch (t: Throwable) {
+                throw IOException(
+                    "Autenticazione BLE con X-T5 fallita (scrittura ACK): riassocia la fotocamera dal menu Bluetooth",
+                    t
+                )
             }
         }
 
@@ -404,8 +460,130 @@ class BleWakeManager(
                     idenChr,
                     FujiBleProtocol.DEFAULT_CLIENT_NAME.toByteArray(Charsets.UTF_8)
                 )
+            }.onFailure { err ->
+                logBuffer?.log("BLE", "CHR_IDEN write warning: ${err.message}")
+            }
+        } else {
+            logBuffer?.log("BLE", "CHR_IDEN characteristic not found")
+        }
+
+        logBuffer?.log("BLE", "Handshake complete (xappMode=$isXAppMode)")
+        return isXAppMode
+    }
+
+    private suspend fun subscribeXAppCharacteristics(gatt: BluetoothGatt) {
+        for (spec in FujiBleProtocol.XAPP_SUBSCRIPTIONS) {
+            val chr = gatt.getService(spec.serviceUuid)?.getCharacteristic(spec.characteristicUuid)
+                ?: if (spec.required) findCharacteristic(gatt, spec.serviceUuid, spec.characteristicUuid) else null
+            if (chr == null) {
+                logBuffer?.log("BLE", "Subscription ${spec.name} absent")
+                continue
+            }
+            try {
+                enableCccd(gatt, chr)
+            } catch (t: Throwable) {
+                if (spec.required) {
+                    throw t
+                }
+                logBuffer?.log("BLE", "Optional subscription ${spec.name} failed: ${t.message}")
             }
         }
+    }
+
+    private suspend fun configurePostSubscriptionXAppState(gatt: BluetoothGatt, isXAppMode: Boolean) {
+        if (isXAppMode) {
+            val syncChr = findCharacteristic(
+                gatt,
+                FujiBleProtocol.SVC_NOTX_UUID,
+                FujiBleProtocol.CHR_GEOTAG_SYNC_INTERVAL_UUID
+            )
+            if (syncChr != null) {
+                runCatching {
+                    writeCharacteristic(gatt, syncChr, FujiBleProtocol.GEOTAG_SYNC_INTERVAL_PAYLOAD)
+                }.onFailure { err ->
+                    logBuffer?.log("BLE", "GEOTAG_SYNC_INTERVAL write warning: ${err.message}")
+                }
+            }
+        }
+
+        val timeChr = findCharacteristic(
+            gatt,
+            FujiBleProtocol.SVC_UNKNOWN3_UUID,
+            FujiBleProtocol.CHR_UNKNOWN_TIME_UUID
+        )
+        if (timeChr != null && (timeSyncRequested || isXAppMode)) {
+            runCatching {
+                writeCharacteristic(gatt, timeChr, FujiBleProtocol.buildCameraTimestampPayload())
+            }.onFailure { err ->
+                logBuffer?.log("BLE", "CHR_UNKNOWN_TIME sync warning: ${err.message}")
+            }
+        }
+    }
+
+    private suspend fun waitForApActivation(
+        gatt: BluetoothGatt,
+        apReady: CompletableDeferred<Unit>
+    ) {
+        val statusChr = findCharacteristic(
+            gatt,
+            FujiBleProtocol.SVC_NOTX_UUID,
+            FujiBleProtocol.CHR_WIFI_READY_STATUS_UUID
+        )
+        val apIndChr = findCharacteristic(
+            gatt,
+            FujiBleProtocol.SVC_CONF_UUID,
+            FujiBleProtocol.CHR_WIFI_AP_STATE_IND_UUID
+        )
+
+        var lastStatusByte: Byte? = null
+        repeat(AP_POLL_MAX_SLICES) { sliceIndex ->
+            val signaled = withTimeoutOrNull(AP_POLL_SLICE_MS) {
+                apReady.await()
+                true
+            } ?: false
+            if (signaled) {
+                return
+            }
+
+            for (chr in listOfNotNull(statusChr, apIndChr)) {
+                if ((chr.properties and BluetoothGattCharacteristic.PROPERTY_READ) == 0) continue
+                val bytes = runCatching { readCharacteristic(gatt, chr) }.getOrNull() ?: continue
+                if (bytes.isEmpty()) continue
+                lastStatusByte = bytes[0]
+                if (FujiBleProtocol.isApReadyIndication(bytes)) {
+                    logBuffer?.log("BLE", "AP ready confirmed via read on ${chr.uuid}")
+                    return
+                }
+                if (chr.uuid == FujiBleProtocol.CHR_WIFI_AP_STATE_IND_UUID &&
+                    FujiBleProtocol.isApStartingIndication(bytes)
+                ) {
+                    apStartingSeen = true
+                }
+            }
+
+            logBuffer?.log(
+                "BLE",
+                "Waiting AP activation slice=${sliceIndex + 1}/$AP_POLL_MAX_SLICES starting=$apStartingSeen lastStatus=${
+                    lastStatusByte?.let { "0x%02X".format(it) } ?: "none"
+                }"
+            )
+        }
+
+        if (apStartingSeen) {
+            logBuffer?.log("BLE", "AP starting (0x02) observed without 0x01; settling 1500ms")
+            delay(AP_STARTING_EXTRA_SETTLE_MS)
+            return
+        }
+
+        if (lastStatusByte != null) {
+            throw IOException(
+                "La X-T5 non ha avviato il Wi-Fi (stato=0x%02X). Torna alla schermata di scatto (Live View) sulla fotocamera e riprova."
+                    .format(lastStatusByte)
+            )
+        }
+        throw IOException(
+            "La X-T5 non ha confermato l'avvio dell'Access Point Wi-Fi. Assicurati che la fotocamera sia accesa in Live View (non nei menu) e riprova."
+        )
     }
 
     private suspend fun readCredentialPair(gatt: BluetoothGatt) {
@@ -424,7 +602,8 @@ class BleWakeManager(
             ?.let { pwdChr ->
                 val raw = runCatching { readCharacteristic(gatt, pwdChr) }.getOrNull()
                 if (raw != null) {
-                    val parsed = FujiBleProtocol.parseCredentialString(raw)
+                    passwordCharacteristicReadable = true
+                    val parsed = FujiBleProtocol.parsePassphraseString(raw)
                     if (parsed.isNotEmpty()) {
                         latestPassphrase = parsed
                     }
@@ -458,25 +637,27 @@ class BleWakeManager(
         } else {
             BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
         }
-
-        val def = CompletableDeferred<UUID>()
-        descriptorWriteDeferred = def
         val modeLabel = if (supportsIndicate) "INDICATE" else "NOTIFY"
-        logBuffer?.log("BLE", "writeDescriptor CCCD $modeLabel chr=${characteristic.uuid}")
 
-        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            cccd.value = value
-            @Suppress("DEPRECATION")
-            gatt.writeDescriptor(cccd)
-        }
-        if (!started) {
-            throw IOException("Impossibile scrivere CCCD per ${characteristic.uuid}")
-        }
-        withTimeout(GATT_OP_TIMEOUT_MS) {
-            def.await()
+        withGattRetry("enableCccd($modeLabel, ${characteristic.uuid})") {
+            val def = CompletableDeferred<UUID>()
+            descriptorWriteDeferred = def
+            logBuffer?.log("BLE", "writeDescriptor CCCD $modeLabel chr=${characteristic.uuid}")
+
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                cccd.value = value
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(cccd)
+            }
+            if (!started) {
+                throw IOException("Impossibile scrivere CCCD per ${characteristic.uuid}")
+            }
+            withTimeout(GATT_OP_TIMEOUT_MS) {
+                def.await()
+            }
         }
     }
 
@@ -484,7 +665,7 @@ class BleWakeManager(
     private suspend fun readCharacteristic(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic
-    ): ByteArray {
+    ): ByteArray = withGattRetry("readCharacteristic(${characteristic.uuid})") {
         val def = CompletableDeferred<Pair<UUID, ByteArray>>()
         readDeferred = def
         if (!gatt.readCharacteristic(characteristic)) {
@@ -493,7 +674,7 @@ class BleWakeManager(
         val (_, bytes) = withTimeout(GATT_OP_TIMEOUT_MS) {
             def.await()
         }
-        return bytes
+        bytes
     }
 
     @SuppressLint("MissingPermission")
@@ -502,34 +683,64 @@ class BleWakeManager(
         characteristic: BluetoothGattCharacteristic,
         payload: ByteArray
     ) {
-        val def = CompletableDeferred<UUID>()
-        writeDeferred = def
+        val writeType = if ((characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
         val writePreview = if (characteristic.uuid == FujiBleProtocol.CHR_WIFI_PASSWORD_UUID) {
             SessionLogBuffer.maskedSecretPreview(payload)
         } else {
             SessionLogBuffer.hexPreview(payload)
         }
-        logBuffer?.log("BLE", "writeCharacteristic uuid=${characteristic.uuid} data=$writePreview")
 
-        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(
-                characteristic,
-                payload,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            ) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            characteristic.value = payload
-            @Suppress("DEPRECATION")
-            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            @Suppress("DEPRECATION")
-            gatt.writeCharacteristic(characteristic)
+        withGattRetry("writeCharacteristic(${characteristic.uuid})") {
+            val def = CompletableDeferred<UUID>()
+            writeDeferred = def
+            logBuffer?.log("BLE", "writeCharacteristic uuid=${characteristic.uuid} type=$writeType data=$writePreview")
+
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(
+                    characteristic,
+                    payload,
+                    writeType
+                ) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.value = payload
+                @Suppress("DEPRECATION")
+                characteristic.writeType = writeType
+                @Suppress("DEPRECATION")
+                gatt.writeCharacteristic(characteristic)
+            }
+            if (!started) {
+                throw IOException("writeCharacteristic(${characteristic.uuid}) ha restituito false")
+            }
+            withTimeout(GATT_OP_TIMEOUT_MS) {
+                def.await()
+            }
         }
-        if (!started) {
-            throw IOException("writeCharacteristic(${characteristic.uuid}) ha restituito false")
-        }
-        withTimeout(GATT_OP_TIMEOUT_MS) {
-            def.await()
+    }
+
+    private suspend inline fun <T> withGattRetry(
+        opName: String,
+        crossinline block: suspend () -> T
+    ): T {
+        return try {
+            block()
+        } catch (first: Throwable) {
+            if (first is CancellationException && first !is TimeoutCancellationException) {
+                throw first
+            }
+            if (!gattConnected.get()) {
+                throw first
+            }
+            logBuffer?.log("BLE", "$opName retry in ${GATT_RETRY_DELAY_MS}ms (${first.message})")
+            delay(GATT_RETRY_DELAY_MS)
+            if (!gattConnected.get()) {
+                throw first
+            }
+            block()
         }
     }
 
@@ -546,6 +757,11 @@ class BleWakeManager(
     companion object {
         private const val TAG = "BleWakeManager"
         private const val GATT_OP_TIMEOUT_MS = 10_000L
-        private const val WIFI_WAKE_TIMEOUT_MS = 12_000L
+        private const val GATT_RETRY_DELAY_MS = 350L
+        private const val PRE_WIFI_TRIGGER_DELAY_MS = 1_000L
+        private const val AP_POLL_SLICE_MS = 5_000L
+        private const val AP_POLL_MAX_SLICES = 3
+        private const val AP_STARTING_EXTRA_SETTLE_MS = 1_500L
+        private const val POST_AP_READY_SETTLE_MS = 450L
     }
 }

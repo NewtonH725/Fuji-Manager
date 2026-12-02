@@ -162,8 +162,13 @@ class GalleryViewModelTest {
         }
 
         val fakeWifi = object : WifiApGateway {
-            override suspend fun joinCameraAp(ssid: String, passphrase: String?, bssid: String?, onNetworkLost: () -> Unit) =
-                BoundWifiSession(1L, ssid)
+            override suspend fun joinCameraAp(
+                ssid: String,
+                passphrase: String?,
+                bssid: String?,
+                isHidden: Boolean,
+                onNetworkLost: () -> Unit
+            ) = BoundWifiSession(1L, ssid)
 
             override fun release() {}
         }

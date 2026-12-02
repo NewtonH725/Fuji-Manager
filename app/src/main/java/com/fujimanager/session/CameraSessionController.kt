@@ -105,6 +105,7 @@ class CameraSessionController(
                     ssid = creds.ssid,
                     passphrase = creds.passphrase,
                     bssid = creds.bssid,
+                    isHidden = creds.isHidden,
                     onNetworkLost = ::handleUnexpectedTransportDisconnect
                 )
 
@@ -504,9 +505,14 @@ class CameraSessionController(
         }
 
         if (!lastConnectOk) {
-            throw IOException(
+            val baseMsg =
                 "Connessione TCP a ${NativePtpBridge.DEFAULT_CAMERA_IP}:${NativePtpBridge.DEFAULT_CAMERA_PORT} fallita dopo $maxAttempts tentativi"
-            )
+            val msg = if (wifiManager.isVpnActive) {
+                "$baseMsg con VPN attiva: disattiva temporaneamente la VPN (o 'Blocca connessioni senza VPN') e riprova"
+            } else {
+                baseMsg
+            }
+            throw IOException(msg)
         }
 
         return withContext(ptpDispatcher) {

@@ -21,14 +21,14 @@ data class SessionLogEntry(
 )
 
 /**
- * Ring buffer in memoria (max [maxEntries] = 300 righe) per diagnostica live in `DEBUG`.
+ * Ring buffer in memoria (max [maxEntries] = 300 righe) per diagnostica di sessione.
  *
- * Quando [isDebugEnabled] è `false` (build release), ogni invocazione di [log]
- * è un no-op immediato con overhead nullo.
+ * La stampa su Logcat resta attiva solo in `BuildConfig.DEBUG` ([emitToLogcat]).
  */
 class SessionLogBuffer(
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
-    private val isDebugEnabled: Boolean = BuildConfig.DEBUG,
+    private val isDebugEnabled: Boolean = true,
+    private val emitToLogcat: Boolean = BuildConfig.DEBUG,
     private val clockMillis: () -> Long = System::currentTimeMillis
 ) {
     private val lock = Any()
@@ -65,8 +65,10 @@ class SessionLogBuffer(
             _entries.value = deque.toList()
         }
 
-        runCatching {
-            Log.d(LOGCAT_TAG, "[$cleanCategory] $cleanMessage")
+        if (emitToLogcat) {
+            runCatching {
+                Log.d(LOGCAT_TAG, "[$cleanCategory] $cleanMessage")
+            }
         }
     }
 
