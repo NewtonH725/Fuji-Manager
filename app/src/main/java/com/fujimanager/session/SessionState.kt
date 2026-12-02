@@ -1,9 +1,10 @@
 package com.fujimanager.session
 
+import com.fujimanager.transport.CameraCapabilities
 import com.fujimanager.transport.TransportMode
 
 /**
- * Stato unificato della sessione fotocamera (Wi-Fi BLE e USB-C OTG).
+ * Stato unificato della sessione fotocamera (Wi-Fi BLE, Wi-Fi Direct e USB-C OTG).
  */
 sealed interface SessionState {
     data object Idle : SessionState
@@ -22,7 +23,8 @@ sealed interface SessionState {
 
     data class Ready(
         val transport: TransportMode,
-        val objectHandles: List<Int>
+        val objectHandles: List<Int>,
+        val capabilities: CameraCapabilities = CameraCapabilities()
     ) : SessionState
 
     data class Transferring(

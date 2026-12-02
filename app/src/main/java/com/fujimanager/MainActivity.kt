@@ -1,6 +1,7 @@
 package com.fujimanager
 
 import android.Manifest
+import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.content.Context
@@ -8,7 +9,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.View
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,12 +24,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.animation.doOnEnd
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fujimanager.storage.CameraProfileStore
+import com.fujimanager.transport.CameraPreferredMode
+import com.fujimanager.transport.CameraProfile
+import com.fujimanager.transport.FujifilmModelMatcher
 import com.fujimanager.transport.TransportMode
 import com.fujimanager.ui.BondedBluetoothCamera
 import com.fujimanager.ui.CameraPickerScreen
@@ -33,6 +43,7 @@ import com.fujimanager.ui.GalleryScreen
 import com.fujimanager.ui.GalleryViewModel
 import com.fujimanager.ui.theme.FujiManagerTheme
 import com.fujimanager.updates.AppUpdateDownloader
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -41,40 +52,70 @@ class MainActivity : ComponentActivity() {
         GalleryViewModel.provideFactory(application as FujiManagerApp)
     }
 
+    private var isSplashFinished by mutableStateOf(true)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val isColdStart = savedInstanceState == null
+        isSplashFinished = !isColdStart
+        if (isColdStart) {
+            val splashStartTime = SystemClock.elapsedRealtime()
+            val contentView: View = findViewById(android.R.id.content)
+            contentView.viewTreeObserver.addOnPreDrawListener(
+                object : ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        val elapsed = SystemClock.elapsedRealtime() - splashStartTime
+                        return if (elapsed >= SPLASH_DURATION_MS) {
+                            contentView.viewTreeObserver.removeOnPreDrawListener(this)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            )
+            splashScreen.setOnExitAnimationListener { splashScreenView ->
+                ObjectAnimator.ofFloat(splashScreenView, View.ALPHA, 1f, 0f).apply {
+                    duration = SPLASH_EXIT_FADE_MS
+                    doOnEnd {
+                        splashScreenView.remove()
+                        isSplashFinished = true
+                    }
+                    start()
+                }
+            }
+        }
+
         val app = application as FujiManagerApp
+        val profileStore = rememberProfileStore(this)
 
         setContent {
             FujiManagerTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 var hasBlePerms by remember { mutableStateOf(hasBluetoothPermissions(this)) }
                 var bondedCameras by remember { mutableStateOf(emptyList<BondedBluetoothCamera>()) }
+                var savedWifiDirectProfiles by remember { mutableStateOf(emptyList<CameraProfile>()) }
                 var showCameraPicker by remember { mutableStateOf(false) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) {
                     hasBlePerms = hasBluetoothPermissions(this)
-                    if (hasBlePerms) {
-                        val list = loadBondedCameras(this)
-                        bondedCameras = list
-                        autoSelectCamera(this, list, viewModel)
-                    }
+                    val bonded = if (hasBlePerms) loadBondedCameras(this) else emptyList()
+                    bondedCameras = bonded
+                    savedWifiDirectProfiles = loadWifiDirectProfiles(profileStore)
+                    autoSelectCamera(profileStore, bonded, viewModel)
                 }
 
                 val refreshState = {
                     app.usbManager.refreshAttachedCamera()
                     hasBlePerms = hasBluetoothPermissions(this)
-                    if (hasBlePerms) {
-                        val list = loadBondedCameras(this)
-                        bondedCameras = list
-                        autoSelectCamera(this, list, viewModel)
-                    } else {
-                        bondedCameras = emptyList()
-                    }
+                    val bonded = if (hasBlePerms) loadBondedCameras(this) else emptyList()
+                    bondedCameras = bonded
+                    savedWifiDirectProfiles = loadWifiDirectProfiles(profileStore)
+                    autoSelectCamera(profileStore, bonded, viewModel)
                 }
 
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -90,11 +131,24 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                var runtimePermissionsRequested by rememberSaveable { mutableStateOf(false) }
+
                 LaunchedEffect(Unit) {
                     viewModel.checkForAppUpdates(ignoredTag = getIgnoredUpdateTag(this@MainActivity))
-                    // Richiede subito eventuali permessi runtime mancanti solo se nessuna X-T5 USB è collegata
-                    if (app.usbManager.attachedCamera.value == null && !hasAllRuntimePermissions(this@MainActivity)) {
-                        permissionLauncher.launch(requiredRuntimePermissions())
+                    if (!isSplashFinished) {
+                        // Fallback difensivo se un OEM non invoca OnExitAnimationListener
+                        delay(SPLASH_DURATION_MS + SPLASH_EXIT_FADE_MS + 150L)
+                        isSplashFinished = true
+                    }
+                }
+
+                LaunchedEffect(isSplashFinished) {
+                    if (isSplashFinished && !runtimePermissionsRequested) {
+                        runtimePermissionsRequested = true
+                        // Richiede subito eventuali permessi runtime mancanti solo dopo lo splash e se nessuna camera USB è collegata
+                        if (app.usbManager.attachedCamera.value == null && !hasAllRuntimePermissions(this@MainActivity)) {
+                            permissionLauncher.launch(requiredRuntimePermissions())
+                        }
                     }
                 }
 
@@ -117,12 +171,34 @@ class MainActivity : ComponentActivity() {
                         },
                         onRefreshBonded = refreshState,
                         onSelectCamera = { selected ->
-                            savePreferredCamera(this, selected)
-                            viewModel.updateBondedCamera(selected.name, selected.address)
+                            val saved = savePreferredBleCamera(profileStore, selected)
+                            viewModel.updateActiveCameraProfile(saved)
                             showCameraPicker = false
                         },
                         onUseUsbInstead = { showCameraPicker = false },
-                        onBack = { showCameraPicker = false }
+                        onBack = { showCameraPicker = false },
+                        savedWifiDirectProfiles = savedWifiDirectProfiles,
+                        selectedProfileId = uiState.activeProfile?.cameraId,
+                        onSelectWifiDirectProfile = { profile ->
+                            profileStore.setActiveProfile(profile.cameraId)
+                            viewModel.updateActiveCameraProfile(profile)
+                            showCameraPicker = false
+                        },
+                        onConnectWifiDirect = { ssid, passphrase, isHidden ->
+                            val directProfile = CameraProfile(
+                                cameraId = CameraProfile.idForWifiDirect(ssid),
+                                displayName = ssid,
+                                lastWifiSsid = ssid,
+                                lastWifiPassphrase = passphrase,
+                                lastWifiHidden = isHidden,
+                                preferredMode = CameraPreferredMode.WIFI_DIRECT
+                            )
+                            profileStore.upsertProfile(directProfile, setActive = true)
+                            savedWifiDirectProfiles = loadWifiDirectProfiles(profileStore)
+                            viewModel.updateActiveCameraProfile(directProfile)
+                            showCameraPicker = false
+                            viewModel.connectWifiDirect(ssid, passphrase, isHidden)
+                        }
                     )
                 } else {
                     GalleryScreen(
@@ -130,10 +206,11 @@ class MainActivity : ComponentActivity() {
                         thumbnails = viewModel.thumbnails,
                         hasWirelessReady = hasBlePerms,
                         onConnectUsb = { viewModel.connectUsb() },
-                        onConnectWifi = { viewModel.connectWifi() },
+                        onConnectWifi = { viewModel.connectConfiguredWireless() },
                         onConfigureWireless = { showCameraPicker = true },
                         onDisconnect = { viewModel.disconnect() },
                         onSelectFilter = { viewModel.setFilter(it) },
+                        onToggleSortOrder = { viewModel.toggleSortOrder() },
                         onToggleSelection = { viewModel.toggleSelection(it) },
                         onClearSelection = { viewModel.clearSelection() },
                         onSelectQualityMode = { viewModel.setJpegQualityMode(it) },
@@ -172,10 +249,16 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val PREFS_NAME = "fujimanager_prefs"
-        private const val KEY_CAMERA_MAC = "bonded_camera_mac"
-        private const val KEY_CAMERA_NAME = "bonded_camera_name"
+        private const val PREFS_NAME = CameraProfileStore.PREFS_NAME
         private const val KEY_IGNORED_UPDATE_TAG = "ignored_update_tag"
+
+        private fun rememberProfileStore(context: Context): CameraProfileStore {
+            return CameraProfileStore(context)
+        }
+
+        private fun loadWifiDirectProfiles(store: CameraProfileStore): List<CameraProfile> {
+            return store.loadProfiles().filter { it.preferredMode == CameraPreferredMode.WIFI_DIRECT }
+        }
 
         private fun getIgnoredUpdateTag(context: Context): String? {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -229,14 +312,10 @@ class MainActivity : ComponentActivity() {
                 .orEmpty()
                 .map { device ->
                     val name = device.name?.takeIf { it.isNotBlank() } ?: "Dispositivo Bluetooth"
-                    val upper = name.uppercase(Locale.ROOT)
-                    val isFuji = upper.contains("X-T5") ||
-                        upper.contains("XT5") ||
-                        upper.contains("FUJIFILM")
                     BondedBluetoothCamera(
                         name = name,
                         address = device.address,
-                        isRecommendedFuji = isFuji
+                        isRecommendedFuji = FujifilmModelMatcher.isFujifilmCameraName(name)
                     )
                 }
                 .sortedWith(
@@ -245,33 +324,54 @@ class MainActivity : ComponentActivity() {
                 )
         }
 
-        private fun savePreferredCamera(context: Context, camera: BondedBluetoothCamera) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_CAMERA_MAC, camera.address)
-                .putString(KEY_CAMERA_NAME, camera.name)
-                .apply()
+        private fun savePreferredBleCamera(
+            store: CameraProfileStore,
+            camera: BondedBluetoothCamera
+        ): CameraProfile {
+            val profile = CameraProfile(
+                cameraId = CameraProfile.idForMac(camera.address),
+                displayName = camera.name,
+                macAddress = camera.address,
+                preferredMode = CameraPreferredMode.WIFI_BLE
+            )
+            store.upsertProfile(profile, setActive = true)
+            return store.getActiveProfile() ?: profile
         }
 
         private fun autoSelectCamera(
-            context: Context,
+            store: CameraProfileStore,
             bonded: List<BondedBluetoothCamera>,
             viewModel: GalleryViewModel
         ) {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val savedMac = prefs.getString(KEY_CAMERA_MAC, null)
-            val matchedSaved = savedMac?.let { mac ->
+            val active = store.getActiveProfile()
+            if (active?.preferredMode == CameraPreferredMode.WIFI_DIRECT &&
+                !active.lastWifiSsid.isNullOrBlank()
+            ) {
+                viewModel.updateActiveCameraProfile(active)
+                return
+            }
+
+            val matchedActiveBle = active?.macAddress?.let { mac ->
                 bonded.firstOrNull { it.address.equals(mac, ignoreCase = true) }
             }
-            val selected = matchedSaved ?: bonded.firstOrNull { it.isRecommendedFuji }
-            if (selected != null) {
-                if (matchedSaved == null) {
-                    savePreferredCamera(context, selected)
-                }
-                viewModel.updateBondedCamera(selected.name, selected.address)
-            } else if (savedMac != null) {
-                viewModel.updateBondedCamera(prefs.getString(KEY_CAMERA_NAME, null), savedMac)
+            if (matchedActiveBle != null) {
+                viewModel.updateActiveCameraProfile(active)
+                return
+            }
+
+            val recommended = bonded.firstOrNull { it.isRecommendedFuji }
+            if (recommended != null && active == null) {
+                val saved = savePreferredBleCamera(store, recommended)
+                viewModel.updateActiveCameraProfile(saved)
+                return
+            }
+
+            if (active != null) {
+                viewModel.updateActiveCameraProfile(active)
             }
         }
+
+        private const val SPLASH_DURATION_MS = 500L
+        private const val SPLASH_EXIT_FADE_MS = 150L
     }
 }

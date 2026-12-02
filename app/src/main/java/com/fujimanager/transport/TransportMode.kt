@@ -12,6 +12,14 @@ sealed interface TransportMode {
         override val badgeLabel: String get() = "Wi-Fi"
     }
 
+    data class WifiDirect(
+        val ssid: String,
+        val passphrase: String? = null,
+        val isHidden: Boolean = false
+    ) : TransportMode {
+        override val badgeLabel: String get() = "Wi-Fi"
+    }
+
     data class UsbOtg(
         val deviceName: String,
         val productName: String,

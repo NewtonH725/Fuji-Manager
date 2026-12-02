@@ -1,3 +1,6 @@
 <resources>
-    <style name="Theme.FujiManager" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.FujiManager" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowSplashScreenBackground">#202020</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+    </style>
 </resources>

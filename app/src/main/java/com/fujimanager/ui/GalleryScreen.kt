@@ -6,6 +6,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +72,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -79,8 +83,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fujimanager.BuildConfig
+import com.fujimanager.R
 import com.fujimanager.diagnostics.SessionLogEntry
 import com.fujimanager.session.SessionState
+import com.fujimanager.transport.CameraPreferredMode
+import com.fujimanager.transport.FujifilmModelMatcher
 import com.fujimanager.transport.TransportMode
 import com.fujimanager.updates.ReleaseUpdateInfo
 import kotlinx.coroutines.delay
@@ -102,6 +109,7 @@ fun GalleryScreen(
     onConfigureWireless: () -> Unit,
     onDisconnect: () -> Unit,
     onSelectFilter: (MediaFilter) -> Unit,
+    onToggleSortOrder: () -> Unit = {},
     onToggleSelection: (Int) -> Unit,
     onClearSelection: () -> Unit,
     onSelectQualityMode: (JpegQualityMode) -> Unit,
@@ -124,6 +132,17 @@ fun GalleryScreen(
     val usbAttached = uiState.attachedUsbCamera != null
     val activeBadge = uiState.activeTransport?.badgeLabel
         ?: if (usbAttached && isDisconnected) "USB-C" else null
+    val hasConfiguredWireless = (hasWirelessReady && uiState.bondedCameraMac != null) ||
+        (uiState.activeProfile?.preferredMode == CameraPreferredMode.WIFI_DIRECT &&
+            !uiState.activeProfile.lastWifiSsid.isNullOrBlank())
+    val activeCameraLabel = uiState.activeProfile?.displayName?.takeIf { it.isNotBlank() }
+        ?: uiState.bondedCameraName?.takeIf { it.isNotBlank() }
+        ?: "Fotocamera Fujifilm"
+    val primaryWirelessButtonLabel = when {
+        !hasConfiguredWireless -> "Connetti Wi-Fi"
+        FujifilmModelMatcher.isXt5Name(activeCameraLabel) -> "Connetti X-T5"
+        else -> "Connetti Wi-Fi"
+    }
     var showDebugSheet by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
 
@@ -155,7 +174,8 @@ fun GalleryScreen(
                             is SessionState.Transferring -> "Trasferimento in corso…"
                             is SessionState.Error -> "Connessione interrotta"
                             SessionState.Idle -> when {
-                                usbAttached -> uiState.attachedUsbCamera?.productName ?: "X-T5 collegata via USB-C"
+                                usbAttached -> uiState.attachedUsbCamera?.productName ?: "Fotocamera collegata via USB-C"
+                                uiState.activeProfile != null -> "Pronta: ${uiState.activeProfile.displayName}"
                                 uiState.bondedCameraName != null -> "Pronta: ${uiState.bondedCameraName}"
                                 else -> "Nessuna fotocamera connessa"
                             }
@@ -188,7 +208,7 @@ fun GalleryScreen(
                         }
                         TextButton(
                             onClick = {
-                                if (hasWirelessReady && uiState.bondedCameraMac != null) {
+                                if (hasConfiguredWireless) {
                                     onConnectWifi()
                                 } else {
                                     onConfigureWireless()
@@ -200,7 +220,7 @@ fun GalleryScreen(
                     } else {
                         Button(
                             onClick = {
-                                if (hasWirelessReady && uiState.bondedCameraMac != null) {
+                                if (hasConfiguredWireless) {
                                     onConnectWifi()
                                 } else {
                                     onConfigureWireless()
@@ -208,12 +228,12 @@ fun GalleryScreen(
                             },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                         ) {
-                            Text("Connetti X-T5", style = MaterialTheme.typography.labelMedium)
+                            Text(primaryWirelessButtonLabel, style = MaterialTheme.typography.labelMedium)
                         }
                         IconButton(onClick = onConfigureWireless) {
                             Icon(
                                 imageVector = Icons.Default.Settings,
-                                contentDescription = "Configura fotocamera Bluetooth",
+                                contentDescription = "Configura fotocamera",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -252,7 +272,7 @@ fun GalleryScreen(
             ConnectionBanner(
                 sessionState = uiState.sessionState,
                 attachedUsbAvailable = usbAttached,
-                hasWirelessReady = hasWirelessReady && uiState.bondedCameraMac != null,
+                hasWirelessReady = hasConfiguredWireless,
                 onRetryWifi = onConnectWifi,
                 onRetryUsb = onConnectUsb,
                 onConfigureWireless = onConfigureWireless,
@@ -285,20 +305,31 @@ fun GalleryScreen(
                 FilterChipBar(
                     activeFilter = uiState.activeFilter,
                     isFilterIndexing = uiState.isFilterIndexing,
-                    onSelectFilter = onSelectFilter
+                    sortOrder = uiState.sortOrder,
+                    sortEnabled = uiState.allHandles.isNotEmpty(),
+                    onSelectFilter = onSelectFilter,
+                    onToggleSortOrder = onToggleSortOrder
                 )
             }
 
             if (uiState.displayedHandles.isEmpty()) {
                 EmptyGalleryPlaceholder(
                     uiState = uiState,
-                    hasWirelessReady = hasWirelessReady,
+                    hasWirelessReady = hasConfiguredWireless,
                     onConnectUsb = onConnectUsb,
                     onConnectWifi = onConnectWifi,
                     onConfigureWireless = onConfigureWireless
                 )
             } else {
                 val gridState = rememberLazyGridState()
+                var hasObservedSortOrder by remember { mutableStateOf(false) }
+                LaunchedEffect(uiState.sortOrder) {
+                    if (hasObservedSortOrder) {
+                        gridState.scrollToItem(0)
+                    } else {
+                        hasObservedSortOrder = true
+                    }
+                }
                 LaunchedEffect(gridState, uiState.displayedHandles.size) {
                     snapshotFlow {
                         val visible = gridState.layoutInfo.visibleItemsInfo
@@ -585,7 +616,7 @@ private fun ConnectionBanner(
     onShowLogs: () -> Unit
 ) {
     val intermediateMessage = when (sessionState) {
-        SessionState.BleConnecting -> "Connessione BLE alla Fujifilm X-T5…"
+        SessionState.BleConnecting -> "Connessione BLE alla fotocamera…"
         SessionState.BleWifiWake -> "Risveglio Access Point Wi-Fi via BLE…"
         SessionState.WifiJoining -> "Connessione alla rete Wi-Fi della fotocamera…"
         SessionState.UsbConnecting -> "Apertura interfaccia USB-C OTG…"
@@ -727,7 +758,10 @@ private fun BatchSummaryBanner(
 private fun FilterChipBar(
     activeFilter: MediaFilter,
     isFilterIndexing: Boolean,
-    onSelectFilter: (MediaFilter) -> Unit
+    sortOrder: GallerySortOrder,
+    sortEnabled: Boolean,
+    onSelectFilter: (MediaFilter) -> Unit,
+    onToggleSortOrder: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -736,30 +770,64 @@ private fun FilterChipBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        MediaFilter.entries.forEach { filter ->
-            FilterChip(
-                selected = activeFilter == filter,
-                onClick = { onSelectFilter(filter) },
-                label = { Text(filter.label) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            MediaFilter.entries.forEach { filter ->
+                FilterChip(
+                    selected = activeFilter == filter,
+                    onClick = { onSelectFilter(filter) },
+                    label = { Text(filter.label, maxLines = 1) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
                 )
-            )
+            }
+            if (isFilterIndexing) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .padding(start = 4.dp)
+                        .size(14.dp)
+                        .semantics { contentDescription = "Indicizzazione in corso" },
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
-        if (isFilterIndexing) {
-            Spacer(modifier = Modifier.weight(1f))
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                strokeWidth = 2.dp,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Text(
-                text = "Indicizzazione…",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        val sortIconRes = if (sortOrder == GallerySortOrder.NEWEST_FIRST) {
+            R.drawable.ic_arrow_downward
+        } else {
+            R.drawable.ic_arrow_upward
         }
+        FilterChip(
+            selected = false,
+            enabled = sortEnabled,
+            onClick = onToggleSortOrder,
+            leadingIcon = {
+                Icon(
+                    painter = painterResource(id = sortIconRes),
+                    contentDescription = sortOrder.label,
+                    modifier = Modifier.size(16.dp)
+                )
+            },
+            label = {
+                Text(
+                    text = sortOrder.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            colors = FilterChipDefaults.filterChipColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                labelColor = MaterialTheme.colorScheme.onSurface,
+                iconColor = MaterialTheme.colorScheme.primary
+            )
+        )
     }
 }
 
@@ -1072,28 +1140,30 @@ private fun EmptyGalleryPlaceholder(
                 }
 
                 uiState.sessionState is SessionState.Idle || uiState.sessionState is SessionState.Error -> {
+                    val configuredLabel = uiState.activeProfile?.displayName?.takeIf { it.isNotBlank() }
+                        ?: uiState.bondedCameraName?.takeIf { it.isNotBlank() }
+                    val ctaLabel = when {
+                        !hasWirelessReady -> "Configura Wi-Fi / BLE"
+                        FujifilmModelMatcher.isXt5Name(configuredLabel) -> "Connetti X-T5"
+                        configuredLabel != null -> "Connetti $configuredLabel"
+                        else -> "Connetti Wi-Fi"
+                    }
                     Text(
-                        text = "Collega la Fujifilm X-T5 via cavo USB-C oppure accendila per la connessione Wi-Fi.",
+                        text = "Collega una fotocamera Fujifilm via cavo USB-C oppure accendila per la connessione Wi-Fi.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
                     Button(
                         onClick = {
-                            if (hasWirelessReady && uiState.bondedCameraMac != null) {
+                            if (hasWirelessReady) {
                                 onConnectWifi()
                             } else {
                                 onConfigureWireless()
                             }
                         }
                     ) {
-                        Text(
-                            if (hasWirelessReady && uiState.bondedCameraMac != null) {
-                                "Connetti X-T5"
-                            } else {
-                                "Configura Wi-Fi / BLE"
-                            }
-                        )
+                        Text(ctaLabel)
                     }
                 }
             }

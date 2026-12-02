@@ -46,6 +46,7 @@ typedef struct FujiSessionContext {
     int io_timeout_ms;
     bool session_open;
     bool resize_for_mobile;
+    bool supports_camera_resize;
     volatile sig_atomic_t cancel_flag;
     char camera_name[64];
     char last_diag[256];
@@ -626,18 +627,100 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeOpenSessionAndInit(
     }
 
     ctx->session_open = true;
+    ctx->supports_camera_resize = true;
     set_diag(ctx, "fuji_setup ok (transport=%d cam=%s)", fuji->transport, ctx->camera_name);
 
     if (fuji->transport == FUJI_FEATURE_XAPP_WIRELESS_COMM) {
         uint16_t val = ctx->resize_for_mobile ? 1 : 2;
         int prop_rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_CompressSmall_D226, val);
-        if (prop_rc != 0) {
+        if (prop_rc == PTP_CHECK_CODE) {
+            ctx->supports_camera_resize = false;
+            LOGW("Initial CompressSmall_D226=%u unsupported (PTP_CHECK_CODE)", val);
+            record_ptp_failure(ctx, "CompressSmall_D226_init_unsupported", PTP_OC_SetDevicePropValue, prop_rc);
+        } else if (prop_rc != 0) {
             LOGW("Initial CompressSmall_D226=%u returned %d", val, prop_rc);
             record_ptp_failure(ctx, "CompressSmall_D226_init", PTP_OC_SetDevicePropValue, prop_rc);
+        }
+    } else if (fuji->transport == FUJI_FEATURE_WIRELESS_COMM) {
+        uint16_t file_size_flag = ctx->resize_for_mobile ? 0 : 1;
+        int prop_rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_EnableCorrectFileSize_D227, file_size_flag);
+        if (prop_rc == PTP_CHECK_CODE) {
+            ctx->supports_camera_resize = false;
+            LOGW("Initial EnableCorrectFileSize_D227=%u unsupported (PTP_CHECK_CODE)", file_size_flag);
+            record_ptp_failure(ctx, "EnableCorrectFileSize_D227_init_unsupported", PTP_OC_SetDevicePropValue, prop_rc);
         }
     }
 
     return JNI_TRUE;
+}
+
+#define RESIZE_STATUS_OK 0
+#define RESIZE_STATUS_UNSUPPORTED 1
+#define RESIZE_STATUS_ERROR (-1)
+
+static jint set_resize_mode_internal(FujiSessionContext *ctx, jboolean enabled) {
+    if (ctx == NULL || ctx->rt == NULL) {
+        return RESIZE_STATUS_ERROR;
+    }
+
+    /* No-op sicuro su USB-C OTG: il downscale avviene localmente su Android */
+    if (ctx->transport == TRANSPORT_USB) {
+        ctx->resize_for_mobile = false;
+        return RESIZE_STATUS_OK;
+    }
+
+    if (ctx->transport != TRANSPORT_IP) {
+        return RESIZE_STATUS_ERROR;
+    }
+
+    struct PtpRuntime *rt = ctx->rt;
+    fujipriv_t *fuji = fuji_get(rt);
+    if (fuji == NULL) {
+        return RESIZE_STATUS_ERROR;
+    }
+
+    ctx->resize_for_mobile = (enabled == JNI_TRUE);
+    fuji->compress_images_for_smartphone = ctx->resize_for_mobile;
+
+    if (!ctx->session_open || rt->io_kill_switch) {
+        return RESIZE_STATUS_OK;
+    }
+
+    if (fuji->transport == FUJI_FEATURE_XAPP_WIRELESS_COMM) {
+        uint16_t val = ctx->resize_for_mobile ? 1 : 2;
+        int rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_CompressSmall_D226, val);
+        if (rc == 0) {
+            return RESIZE_STATUS_OK;
+        }
+        if (rc == PTP_CHECK_CODE) {
+            ctx->supports_camera_resize = false;
+            record_ptp_failure(ctx, "CompressSmall_D226_unsupported", PTP_OC_SetDevicePropValue, rc);
+            LOGW("CompressSmall_D226 unsupported by camera (PTP_CHECK_CODE)");
+            return RESIZE_STATUS_UNSUPPORTED;
+        }
+        record_ptp_failure(ctx, "CompressSmall_D226", PTP_OC_SetDevicePropValue, rc);
+        LOGE("Failed setting CompressSmall_D226=%u: rc=%d", val, rc);
+        return RESIZE_STATUS_ERROR;
+    }
+
+    if (fuji->transport == FUJI_FEATURE_WIRELESS_COMM) {
+        uint16_t file_size_flag = ctx->resize_for_mobile ? 0 : 1;
+        int rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_EnableCorrectFileSize_D227, file_size_flag);
+        if (rc == 0) {
+            return RESIZE_STATUS_OK;
+        }
+        if (rc == PTP_CHECK_CODE) {
+            ctx->supports_camera_resize = false;
+            record_ptp_failure(ctx, "EnableCorrectFileSize_D227_unsupported", PTP_OC_SetDevicePropValue, rc);
+            LOGW("EnableCorrectFileSize_D227 unsupported by camera (PTP_CHECK_CODE)");
+            return RESIZE_STATUS_UNSUPPORTED;
+        }
+        record_ptp_failure(ctx, "EnableCorrectFileSize_D227", PTP_OC_SetDevicePropValue, rc);
+        LOGE("Failed setting EnableCorrectFileSize_D227=%u: rc=%d", file_size_flag, rc);
+        return RESIZE_STATUS_ERROR;
+    }
+
+    return RESIZE_STATUS_UNSUPPORTED;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -649,54 +732,19 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeSetResizeForMobile(
 ) {
     (void)env;
     (void)thiz;
+    return set_resize_mode_internal(from_handle(session_ptr), enabled) >= 0 ? JNI_TRUE : JNI_FALSE;
+}
 
-    FujiSessionContext *ctx = from_handle(session_ptr);
-    if (ctx == NULL || ctx->rt == NULL) {
-        return JNI_FALSE;
-    }
-
-    /* No-op sicuro su USB-C OTG: il downscale avviene localmente su Android */
-    if (ctx->transport == TRANSPORT_USB) {
-        ctx->resize_for_mobile = false;
-        return JNI_TRUE;
-    }
-
-    if (ctx->transport != TRANSPORT_IP) {
-        return JNI_FALSE;
-    }
-
-    struct PtpRuntime *rt = ctx->rt;
-    fujipriv_t *fuji = fuji_get(rt);
-    if (fuji == NULL) {
-        return JNI_FALSE;
-    }
-
-    ctx->resize_for_mobile = (enabled == JNI_TRUE);
-    fuji->compress_images_for_smartphone = ctx->resize_for_mobile;
-
-    if (!ctx->session_open || rt->io_kill_switch) {
-        return JNI_TRUE;
-    }
-
-    if (fuji->transport == FUJI_FEATURE_XAPP_WIRELESS_COMM) {
-        uint16_t val = ctx->resize_for_mobile ? 1 : 2;
-        int rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_CompressSmall_D226, val);
-        if (rc != 0 && rc != PTP_CHECK_CODE) {
-            record_ptp_failure(ctx, "CompressSmall_D226", PTP_OC_SetDevicePropValue, rc);
-            LOGE("Failed setting CompressSmall_D226=%u: rc=%d", val, rc);
-            return JNI_FALSE;
-        }
-    } else if (fuji->transport == FUJI_FEATURE_WIRELESS_COMM) {
-        uint16_t file_size_flag = ctx->resize_for_mobile ? 0 : 1;
-        int rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_EnableCorrectFileSize_D227, file_size_flag);
-        if (rc != 0 && rc != PTP_CHECK_CODE) {
-            record_ptp_failure(ctx, "EnableCorrectFileSize_D227", PTP_OC_SetDevicePropValue, rc);
-            LOGE("Failed setting EnableCorrectFileSize_D227=%u: rc=%d", file_size_flag, rc);
-            return JNI_FALSE;
-        }
-    }
-
-    return JNI_TRUE;
+JNIEXPORT jint JNICALL
+Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeSetResizeModeStatus(
+    JNIEnv *env,
+    jobject thiz,
+    jlong session_ptr,
+    jboolean enabled
+) {
+    (void)env;
+    (void)thiz;
+    return set_resize_mode_internal(from_handle(session_ptr), enabled);
 }
 
 static jintArray build_reversed_jint_array(JNIEnv *env, const uint32_t *src, jsize count) {
@@ -1066,4 +1114,35 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetLastDiagnostic(
         return NULL;
     }
     return (*env)->NewStringUTF(env, ctx->last_diag);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetCameraName(
+    JNIEnv *env,
+    jobject thiz,
+    jlong session_ptr
+) {
+    (void)thiz;
+
+    FujiSessionContext *ctx = from_handle(session_ptr);
+    if (ctx == NULL || ctx->camera_name[0] == '\0') {
+        return NULL;
+    }
+    return (*env)->NewStringUTF(env, ctx->camera_name);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeSupportsCameraSideResize(
+    JNIEnv *env,
+    jobject thiz,
+    jlong session_ptr
+) {
+    (void)env;
+    (void)thiz;
+
+    FujiSessionContext *ctx = from_handle(session_ptr);
+    if (ctx == NULL || ctx->transport == TRANSPORT_USB) {
+        return JNI_FALSE;
+    }
+    return ctx->supports_camera_resize ? JNI_TRUE : JNI_FALSE;
 }

@@ -268,6 +268,63 @@ class CameraSessionControllerTest {
         assertEquals(1, fakeBle.closeCalls)
     }
 
+    @Test
+    fun wifiDirectSkipsBleAndTransitionsThroughWifiJoiningToReady() = runBlocking {
+        fakeNative.handlesToReturn = intArrayOf(401, 400)
+        val observed = mutableListOf<SessionState>()
+        val job = launch(Dispatchers.Unconfined) {
+            controller.state.collect { observed.add(it) }
+        }
+
+        controller.connectWifiDirect(
+            ssid = "FUJIFILM-X-T3-1234",
+            passphrase = null,
+            isHidden = false,
+            resizeForMobile = true
+        )
+        job.cancel()
+
+        assertEquals(0, fakeBle.wakeCalls)
+        assertEquals(1, fakeWifi.joinCalls)
+        assertEquals(false, fakeWifi.lastIsHidden)
+        assertEquals(1, fakeNative.openSessionCalls)
+        assertFalse(observed.any { it == SessionState.BleConnecting || it == SessionState.BleWifiWake })
+        assertTrue(observed.any { it == SessionState.WifiJoining })
+        val ready = controller.state.value as SessionState.Ready
+        assertTrue(ready.transport is TransportMode.WifiDirect)
+        assertEquals(listOf(401, 400), ready.objectHandles)
+    }
+
+    @Test
+    fun wifiResizeUnsupportedFlipsCapabilityToLocalFallbackWithoutBreakingDownload() = runBlocking {
+        fakeNative.handlesToReturn = intArrayOf(77)
+        fakeNative.partialPayload = ByteArray(256) { 0x42 }
+        fakeNative.resizeModeStatusToReturn = NativePtpBridge.RESIZE_STATUS_UNSUPPORTED
+
+        controller.connectWifi(cameraMacAddress = "AA:BB:CC:DD:EE:FF", resizeForMobile = false)
+        assertTrue(controller.capabilities.supportsCameraSideResize)
+
+        val info = controller.prepareDownloadObjectInfo(
+            objectHandle = 77,
+            isRaf = false,
+            resizeJpegTo3M = true
+        )
+        assertNotNull(info)
+        assertFalse(controller.capabilities.supportsCameraSideResize)
+
+        val out = ByteArrayOutputStream()
+        val downloaded = controller.downloadObject(
+            objectHandle = 77,
+            filename = "DSCF0077.JPG",
+            isRaf = false,
+            resizeJpegTo3M = false,
+            expectedSize = 256L,
+            output = out
+        )
+        assertEquals(256L, downloaded)
+        assertArrayEquals(fakeNative.partialPayload, out.toByteArray())
+    }
+
     private class FakeBleWakeGateway : BleWakeGateway {
         var wakeCalls = 0
         var closeCalls = 0
@@ -363,6 +420,7 @@ class CameraSessionControllerTest {
         var lastOpenIsUsbMode: Boolean? = null
         var lastOpenResizeForMobile: Boolean? = null
         val setResizeCalls = mutableListOf<Boolean>()
+        var resizeModeStatusToReturn: Int = NativePtpBridge.RESIZE_STATUS_OK
 
         var handlesToReturn: IntArray = intArrayOf()
         var partialPayload: ByteArray = ByteArray(0)
@@ -419,7 +477,12 @@ class CameraSessionControllerTest {
 
         override fun nativeSetResizeForMobile(sessionPtr: Long, enabled: Boolean): Boolean {
             setResizeCalls.add(enabled)
-            return true
+            return resizeModeStatusToReturn >= 0
+        }
+
+        override fun nativeSetResizeModeStatus(sessionPtr: Long, enabled: Boolean): Int {
+            setResizeCalls.add(enabled)
+            return resizeModeStatusToReturn
         }
 
         override fun nativeListObjectHandles(sessionPtr: Long): IntArray = handlesToReturn

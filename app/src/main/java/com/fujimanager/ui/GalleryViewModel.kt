@@ -1,5 +1,7 @@
 package com.fujimanager.ui
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.mutableStateMapOf
@@ -12,10 +14,13 @@ import com.fujimanager.FujiManagerApp
 import com.fujimanager.nativeptp.NativeObjectInfo
 import com.fujimanager.session.CameraSessionController
 import com.fujimanager.session.SessionState
+import com.fujimanager.storage.CameraProfileStore
 import com.fujimanager.storage.DownloadFormat
 import com.fujimanager.storage.JpegLocalResizer
 import com.fujimanager.storage.MediaStoreSaver
 import com.fujimanager.storage.ThumbDiskCache
+import com.fujimanager.transport.CameraPreferredMode
+import com.fujimanager.transport.CameraProfile
 import com.fujimanager.transport.TransportMode
 import com.fujimanager.transport.UsbCameraGateway
 import com.fujimanager.transport.UsbCameraInfo
@@ -37,6 +42,22 @@ enum class MediaFilter(val label: String) {
     ALL("Tutti"),
     JPEG("JPEG"),
     RAF("RAW")
+}
+
+enum class GallerySortOrder(val label: String) {
+    NEWEST_FIRST("Più recenti"),
+    OLDEST_FIRST("Meno recenti");
+
+    fun toggled(): GallerySortOrder = when (this) {
+        NEWEST_FIRST -> OLDEST_FIRST
+        OLDEST_FIRST -> NEWEST_FIRST
+    }
+
+    companion object {
+        fun fromStored(value: String?): GallerySortOrder {
+            return entries.firstOrNull { it.name == value } ?: NEWEST_FIRST
+        }
+    }
 }
 
 enum class JpegQualityMode(val label: String) {
@@ -72,12 +93,14 @@ data class GalleryUiState(
     val sessionState: SessionState = SessionState.Idle,
     val activeTransport: TransportMode? = null,
     val attachedUsbCamera: UsbCameraInfo? = null,
+    val activeProfile: CameraProfile? = null,
     val bondedCameraName: String? = null,
     val bondedCameraMac: String? = null,
     val allHandles: List<Int> = emptyList(),
     val displayedHandles: List<Int> = emptyList(),
     val objectInfoMap: Map<Int, NativeObjectInfo> = emptyMap(),
     val activeFilter: MediaFilter = MediaFilter.ALL,
+    val sortOrder: GallerySortOrder = GallerySortOrder.NEWEST_FIRST,
     val isFilterIndexing: Boolean = false,
     val indexedCount: Int = 0,
     val selectedHandles: Set<Int> = emptySet(),
@@ -148,13 +171,20 @@ class GalleryViewModel(
     private val mediaStoreSaver: MediaStoreSaver,
     private val jpegLocalResizer: JpegLocalResizer,
     private val updateChecker: UpdateCheckGateway? = null,
+    private val prefs: SharedPreferences? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val decodeThumbnail: (ByteArray) -> ImageBitmap? = { bytes ->
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
     }
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(GalleryUiState())
+    private val _uiState = MutableStateFlow(
+        GalleryUiState(
+            sortOrder = GallerySortOrder.fromStored(
+                prefs?.getString(KEY_GALLERY_SORT_ORDER, null)
+            )
+        )
+    )
     val uiState: StateFlow<GalleryUiState> = _uiState.asStateFlow()
 
     private val _batchProgress = MutableStateFlow<BatchProgressUi?>(null)
@@ -283,10 +313,38 @@ class GalleryViewModel(
     }
 
     fun updateBondedCamera(name: String?, macAddress: String?) {
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val updatedProfile = if (macAddress != null) {
+                val id = CameraProfile.idForMac(macAddress)
+                if (current.activeProfile?.cameraId == id) {
+                    current.activeProfile.copy(displayName = name ?: current.activeProfile.displayName)
+                } else if (current.activeProfile == null) {
+                    CameraProfile(
+                        cameraId = id,
+                        displayName = name ?: "Fotocamera Fujifilm",
+                        macAddress = macAddress,
+                        preferredMode = CameraPreferredMode.WIFI_BLE
+                    )
+                } else {
+                    current.activeProfile
+                }
+            } else {
+                current.activeProfile
+            }
+            current.copy(
+                activeProfile = updatedProfile,
                 bondedCameraName = name,
                 bondedCameraMac = macAddress
+            )
+        }
+    }
+
+    fun updateActiveCameraProfile(profile: CameraProfile?) {
+        _uiState.update {
+            it.copy(
+                activeProfile = profile,
+                bondedCameraName = profile?.displayName,
+                bondedCameraMac = profile?.macAddress
             )
         }
     }
@@ -310,6 +368,41 @@ class GalleryViewModel(
         }
     }
 
+    fun connectWifiDirect(
+        ssid: String,
+        passphrase: String? = null,
+        isHidden: Boolean = false
+    ) {
+        val cleanSsid = ssid.trim()
+        if (cleanSsid.isEmpty() || connectionJob?.isActive == true) return
+        _uiState.update { it.copy(batchSummary = null) }
+        connectionJob = viewModelScope.launch {
+            val resize = _uiState.value.jpegQualityMode == JpegQualityMode.RESIZED_3M
+            sessionController.connectWifiDirect(
+                ssid = cleanSsid,
+                passphrase = passphrase,
+                isHidden = isHidden,
+                resizeForMobile = resize
+            )
+        }
+    }
+
+    fun connectConfiguredWireless() {
+        val snapshot = _uiState.value
+        val profile = snapshot.activeProfile
+        if (profile?.preferredMode == CameraPreferredMode.WIFI_DIRECT &&
+            !profile.lastWifiSsid.isNullOrBlank()
+        ) {
+            connectWifiDirect(
+                ssid = profile.lastWifiSsid,
+                passphrase = profile.lastWifiPassphrase,
+                isHidden = profile.lastWifiHidden
+            )
+        } else {
+            connectWifi(profile?.macAddress ?: snapshot.bondedCameraMac)
+        }
+    }
+
     fun disconnect() {
         cancelBatchDownload()
         prefetchJob?.cancel()
@@ -328,6 +421,32 @@ class GalleryViewModel(
             _uiState.update { it.copy(isFilterIndexing = false) }
         } else {
             startFilterIndexing(filter)
+        }
+    }
+
+    fun toggleSortOrder() {
+        setSortOrder(_uiState.value.sortOrder.toggled())
+    }
+
+    fun setSortOrder(order: GallerySortOrder) {
+        if (_uiState.value.sortOrder == order) return
+        prefs?.edit()?.putString(KEY_GALLERY_SORT_ORDER, order.name)?.apply()
+        _uiState.update { current ->
+            val sorted = filterAndSortHandles(
+                allHandles = current.allHandles,
+                infoMap = current.objectInfoMap,
+                filter = current.activeFilter,
+                sortOrder = order,
+                unsupported = unsupportedHandles
+            )
+            current.copy(
+                sortOrder = order,
+                displayedHandles = sorted
+            )
+        }
+        val displayed = _uiState.value.displayedHandles
+        if (sessionController.state.value is SessionState.Ready && displayed.isNotEmpty()) {
+            onVisibleRangeChanged(0, minOf(displayed.lastIndex, 11))
         }
     }
 
@@ -421,7 +540,7 @@ class GalleryViewModel(
                 if (!info.isSupportedPhoto) continue
 
                 val diskKey = ThumbDiskCache.buildKey(
-                    cameraId = STABLE_CAMERA_ID,
+                    cameraId = activeCacheCameraId(),
                     filename = info.filename,
                     captureDate = info.captureDate,
                     fileSize = info.compressedSize
@@ -523,7 +642,9 @@ class GalleryViewModel(
                     )
 
                     try {
-                        if (transport is TransportMode.UsbOtg && format == DownloadFormat.JPEG_RESIZED) {
+                        val useLocalJpegResize = (format == DownloadFormat.JPEG_RESIZED) &&
+                            (transport is TransportMode.UsbOtg || !sessionController.capabilities.supportsCameraSideResize)
+                        if (useLocalJpegResize) {
                             jpegLocalResizer.resizeAndSave(
                                 filename = filename,
                                 captureDateMillis = captureMs
@@ -612,11 +733,18 @@ class GalleryViewModel(
         ramCache.clear()
         _thumbnails.clear()
         _uiState.update { current ->
+            val displayed = filterAndSortHandles(
+                allHandles = handles,
+                infoMap = emptyMap(),
+                filter = current.activeFilter,
+                sortOrder = current.sortOrder,
+                unsupported = unsupportedHandles
+            )
             current.copy(
                 sessionState = newState,
                 activeTransport = transport,
                 allHandles = handles,
-                displayedHandles = handles,
+                displayedHandles = displayed,
                 objectInfoMap = emptyMap(),
                 selectedHandles = emptySet(),
                 selectedJpegCount = 0,
@@ -686,10 +814,20 @@ class GalleryViewModel(
                     put(handle, info)
                 }
             }
-            val filtered = if (current.activeFilter == MediaFilter.ALL && !hasUnsupported) {
+            val filtered = if (
+                current.activeFilter == MediaFilter.ALL &&
+                !hasUnsupported &&
+                updatedMap.size < current.allHandles.size
+            ) {
                 current.displayedHandles
             } else {
-                filterHandles(current.allHandles, updatedMap, current.activeFilter, unsupportedHandles)
+                filterAndSortHandles(
+                    allHandles = current.allHandles,
+                    infoMap = updatedMap,
+                    filter = current.activeFilter,
+                    sortOrder = current.sortOrder,
+                    unsupported = unsupportedHandles
+                )
             }
             val (jpegs, rafs) = if (current.selectedHandles.isEmpty()) {
                 0 to 0
@@ -708,10 +846,11 @@ class GalleryViewModel(
 
     private fun recomputeDisplayedHandles() {
         _uiState.update { current ->
-            val filtered = filterHandles(
+            val filtered = filterAndSortHandles(
                 allHandles = current.allHandles,
                 infoMap = current.objectInfoMap,
                 filter = current.activeFilter,
+                sortOrder = current.sortOrder,
                 unsupported = unsupportedHandles
             )
             current.copy(displayedHandles = filtered)
@@ -735,11 +874,23 @@ class GalleryViewModel(
         }
     }
 
+    private fun activeCacheCameraId(): String {
+        val state = _uiState.value
+        state.activeProfile?.let { return it.stableCacheCameraId }
+        val transport = state.activeTransport
+        if (transport is TransportMode.WifiDirect) {
+            return CameraProfile.idForWifiDirect(transport.ssid)
+        }
+        return STABLE_CAMERA_ID
+    }
+
     companion object {
         const val PREFETCH_AHEAD_COUNT = 18
         const val PREFETCH_BEHIND_COUNT = 6
+        const val KEY_GALLERY_SORT_ORDER = "gallery_sort_order"
         private const val FILTER_INDEX_BATCH_SIZE = 16
-        private const val STABLE_CAMERA_ID = "FUJIFILM_X-T5"
+        private const val STABLE_CAMERA_ID = CameraProfile.DEFAULT_XT5_CACHE_ID
+        private val FILENAME_SEQUENCE_REGEX = Regex("""(\d+)(?!.*\d)""")
 
         fun computePrefetchOrder(
             handles: List<Int>,
@@ -767,17 +918,86 @@ class GalleryViewModel(
             return result
         }
 
-        private fun filterHandles(
+        internal fun filterAndSortHandles(
             allHandles: List<Int>,
             infoMap: Map<Int, NativeObjectInfo>,
             filter: MediaFilter,
-            unsupported: Set<Int>
+            sortOrder: GallerySortOrder,
+            unsupported: Set<Int> = emptySet()
         ): List<Int> {
-            return when (filter) {
+            val filtered = when (filter) {
                 MediaFilter.ALL -> allHandles.filter { it !in unsupported }
                 MediaFilter.JPEG -> allHandles.filter { infoMap[it]?.isJpeg == true }
                 MediaFilter.RAF -> allHandles.filter { infoMap[it]?.isRaf == true }
             }
+            return sortHandles(filtered, infoMap, sortOrder)
+        }
+
+        internal fun sortHandles(
+            handles: List<Int>,
+            infoMap: Map<Int, NativeObjectInfo>,
+            sortOrder: GallerySortOrder
+        ): List<Int> {
+            if (handles.size <= 1) return handles
+
+            val timestamps = HashMap<Int, Long>(handles.size)
+            for (handle in handles) {
+                val dateStr = infoMap[handle]?.captureDate
+                val ts = if (!dateStr.isNullOrBlank()) {
+                    MediaStoreSaver.parsePtpCaptureDateMillis(dateStr) ?: 0L
+                } else {
+                    0L
+                }
+                if (ts <= 0L) {
+                    return when (sortOrder) {
+                        GallerySortOrder.NEWEST_FIRST -> handles
+                        GallerySortOrder.OLDEST_FIRST -> handles.asReversed()
+                    }
+                }
+                timestamps[handle] = ts
+            }
+
+            val nativeIndex = HashMap<Int, Int>(handles.size)
+            handles.forEachIndexed { index, handle -> nativeIndex[handle] = index }
+
+            val comparator = Comparator<Int> { a, b ->
+                val tsA = timestamps[a] ?: 0L
+                val tsB = timestamps[b] ?: 0L
+                val tsCmp = tsA.compareTo(tsB)
+                if (tsCmp != 0) {
+                    return@Comparator if (sortOrder == GallerySortOrder.NEWEST_FIRST) -tsCmp else tsCmp
+                }
+
+                val infoA = infoMap[a]
+                val infoB = infoMap[b]
+                val seqA = extractFilenameSequence(infoA?.filename)
+                val seqB = extractFilenameSequence(infoB?.filename)
+                if (seqA != null && seqB != null && seqA != seqB) {
+                    val seqCmp = seqA.compareTo(seqB)
+                    return@Comparator if (sortOrder == GallerySortOrder.NEWEST_FIRST) -seqCmp else seqCmp
+                }
+
+                val nameCmp = (infoA?.filename ?: "").compareTo(infoB?.filename ?: "", ignoreCase = true)
+                if (nameCmp != 0) {
+                    return@Comparator if (sortOrder == GallerySortOrder.NEWEST_FIRST) -nameCmp else nameCmp
+                }
+
+                val handleCmp = a.compareTo(b)
+                if (handleCmp != 0) {
+                    return@Comparator if (sortOrder == GallerySortOrder.NEWEST_FIRST) -handleCmp else handleCmp
+                }
+
+                val idxA = nativeIndex[a] ?: 0
+                val idxB = nativeIndex[b] ?: 0
+                if (sortOrder == GallerySortOrder.NEWEST_FIRST) idxA.compareTo(idxB) else idxB.compareTo(idxA)
+            }
+            return handles.sortedWith(comparator)
+        }
+
+        private fun extractFilenameSequence(filename: String?): Long? {
+            if (filename.isNullOrBlank()) return null
+            val baseName = filename.substringBeforeLast('.')
+            return FILENAME_SEQUENCE_REGEX.find(baseName)?.groupValues?.getOrNull(1)?.toLongOrNull()
         }
 
         private fun countSelectedTypes(
@@ -809,7 +1029,8 @@ class GalleryViewModel(
                         thumbDiskCache = app.thumbDiskCache,
                         mediaStoreSaver = app.mediaStoreSaver,
                         jpegLocalResizer = app.jpegLocalResizer,
-                        updateChecker = app.updateChecker
+                        updateChecker = app.updateChecker,
+                        prefs = app.getSharedPreferences(CameraProfileStore.PREFS_NAME, Context.MODE_PRIVATE)
                     ) as T
                 }
             }

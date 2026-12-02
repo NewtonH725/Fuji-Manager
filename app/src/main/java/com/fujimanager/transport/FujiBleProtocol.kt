@@ -12,7 +12,8 @@ data class CameraWifiCredentials(
     val ssid: String,
     val passphrase: String?,
     val bssid: String? = null,
-    val isHidden: Boolean = !passphrase.isNullOrEmpty()
+    val isHidden: Boolean = !passphrase.isNullOrEmpty(),
+    val detectedVariant: BleProtocolVariant = BleProtocolVariant.XAPP_SECURE
 )
 
 data class GattSubscriptionSpec(
@@ -90,6 +91,16 @@ object FujiBleProtocol {
         GattSubscriptionSpec("NOT9 (Wi-Fi ready)", SVC_NOTX_UUID, CHR_WIFI_READY_STATUS_UUID),
         GattSubscriptionSpec("NOT10", SVC_NOTX_UUID, CHR_NOT10_UUID),
         GattSubscriptionSpec("GEOTAG_SYNC_INTERVAL", SVC_NOTX_UUID, CHR_GEOTAG_SYNC_INTERVAL_UUID)
+    )
+
+    // Sottoscrizioni Camera Remote legacy da third_party/libfuji/lib/bluetooth.c:622-630
+    val LEGACY_SUBSCRIPTIONS: List<GattSubscriptionSpec> = listOf(
+        GattSubscriptionSpec("NOT4 (Wi-Fi SSID)", SVC_NOTX_UUID, CHR_WIFI_SSID_UUID),
+        GattSubscriptionSpec("IND1 (AP state)", SVC_CONF_UUID, CHR_WIFI_AP_STATE_IND_UUID),
+        GattSubscriptionSpec("IND2", SVC_CONF_UUID, CHR_IND2_UUID),
+        GattSubscriptionSpec("NOT1", SVC_CONF_UUID, CHR_NOT1_UUID),
+        GattSubscriptionSpec("GEOTAG_UPDATE", SVC_CONF_UUID, CHR_GEOTAG_UPDATE_UUID),
+        GattSubscriptionSpec("IND3", SVC_CONF_UUID, CHR_IND3_UUID)
     )
 
     val WIFI_TRIGGER_XAPP_PAYLOAD: ByteArray = byteArrayOf(0x04, 0x00)

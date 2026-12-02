@@ -5,7 +5,9 @@ import com.fujimanager.diagnostics.SessionLogBuffer
 import com.fujimanager.nativeptp.FujiNativeBridge
 import com.fujimanager.nativeptp.NativeObjectInfo
 import com.fujimanager.nativeptp.NativePtpBridge
+import com.fujimanager.transport.BleProtocolVariant
 import com.fujimanager.transport.BleWakeGateway
+import com.fujimanager.transport.CameraCapabilities
 import com.fujimanager.transport.TransportMode
 import com.fujimanager.transport.UsbCameraGateway
 import com.fujimanager.transport.WifiApGateway
@@ -77,6 +79,18 @@ class CameraSessionController(
     @Volatile
     private var transportDetachedFlag: Boolean = false
 
+    @Volatile
+    private var currentCapabilities: CameraCapabilities = CameraCapabilities()
+
+    val capabilities: CameraCapabilities
+        get() = currentCapabilities
+
+    @Volatile
+    private var connectedCameraModelName: String? = null
+
+    val cameraModelName: String?
+        get() = connectedCameraModelName
+
     // Preallocato e riutilizzato esclusivamente dentro ptpDispatcher
     private val chunkBuffer = ByteArray(NativePtpBridge.PARTIAL_OBJECT_CHUNK_SIZE)
 
@@ -93,12 +107,19 @@ class CameraSessionController(
             activeTransport = mode
             transportDetachedFlag = false
             transferCancelledFlag = false
+            currentCapabilities = CameraCapabilities()
+            connectedCameraModelName = null
 
             try {
                 transitionTo(SessionState.BleConnecting)
                 val creds = bleWakeManager.wakeCameraWifi(cameraMacAddress) {
                     transitionTo(SessionState.BleWifiWake)
                 }
+
+                currentCapabilities = CameraCapabilities(
+                    supportsCameraSideResize = true,
+                    bleVariant = creds.detectedVariant
+                )
 
                 transitionTo(SessionState.WifiJoining)
                 val wifiSession = wifiManager.joinCameraAp(
@@ -109,19 +130,14 @@ class CameraSessionController(
                     onNetworkLost = ::handleUnexpectedTransportDisconnect
                 )
 
-                transitionTo(SessionState.PtpHandshaking(mode))
-                if (wifiSettlingDelayMs > 0L) {
-                    delay(wifiSettlingDelayMs)
-                }
-
-                val handles = establishNativeWifiSession(
+                val handles = completeWifiPtpSetup(
+                    mode = mode,
                     netHandle = wifiSession.networkHandle,
                     resizeForMobile = resizeForMobile
                 )
 
                 readyObjectHandles = handles
-                currentWifiResizeEnabled = resizeForMobile
-                transitionTo(SessionState.Ready(mode, handles))
+                transitionTo(SessionState.Ready(mode, handles, currentCapabilities))
             } catch (ce: CancellationException) {
                 teardownLocked(SessionState.Idle)
                 throw ce
@@ -129,12 +145,102 @@ class CameraSessionController(
                 Log.e(TAG, "Wi-Fi connection failed", t)
                 teardownLocked(
                     SessionState.Error(
-                        message = t.message ?: "Errore connessione Wi-Fi con X-T5",
+                        message = t.message ?: "Errore connessione Wi-Fi con fotocamera",
                         transport = mode
                     )
                 )
             }
         }
+    }
+
+    suspend fun connectWifiDirect(
+        ssid: String,
+        passphrase: String? = null,
+        isHidden: Boolean = false,
+        resizeForMobile: Boolean = true
+    ) {
+        sessionMutex.withLock {
+            if (sessionPtr != 0L || activeTransport != null) {
+                teardownLocked(SessionState.Idle)
+            }
+
+            val cleanSsid = ssid.trim()
+            val cleanPass = passphrase?.takeIf { it.isNotEmpty() }
+            val mode = TransportMode.WifiDirect(
+                ssid = cleanSsid,
+                passphrase = cleanPass,
+                isHidden = isHidden
+            )
+            activeTransport = mode
+            transportDetachedFlag = false
+            transferCancelledFlag = false
+            currentCapabilities = CameraCapabilities(
+                supportsCameraSideResize = true,
+                bleVariant = BleProtocolVariant.AUTO
+            )
+            connectedCameraModelName = null
+
+            try {
+                transitionTo(SessionState.WifiJoining)
+                val wifiSession = wifiManager.joinCameraAp(
+                    ssid = cleanSsid,
+                    passphrase = cleanPass,
+                    bssid = null,
+                    isHidden = isHidden,
+                    onNetworkLost = ::handleUnexpectedTransportDisconnect
+                )
+
+                val handles = completeWifiPtpSetup(
+                    mode = mode,
+                    netHandle = wifiSession.networkHandle,
+                    resizeForMobile = resizeForMobile
+                )
+
+                readyObjectHandles = handles
+                transitionTo(SessionState.Ready(mode, handles, currentCapabilities))
+            } catch (ce: CancellationException) {
+                teardownLocked(SessionState.Idle)
+                throw ce
+            } catch (t: Throwable) {
+                Log.e(TAG, "Wi-Fi Direct connection failed", t)
+                teardownLocked(
+                    SessionState.Error(
+                        message = t.message ?: "Errore connessione Wi-Fi diretto",
+                        transport = mode
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun completeWifiPtpSetup(
+        mode: TransportMode,
+        netHandle: Long,
+        resizeForMobile: Boolean
+    ): List<Int> {
+        transitionTo(SessionState.PtpHandshaking(mode))
+        if (wifiSettlingDelayMs > 0L) {
+            delay(wifiSettlingDelayMs)
+        }
+
+        val handles = establishNativeWifiSession(
+            netHandle = netHandle,
+            resizeForMobile = resizeForMobile
+        )
+
+        val ptr = sessionPtr
+        if (ptr != 0L) {
+            connectedCameraModelName = runCatching { nativeBridge.nativeGetCameraName(ptr) }.getOrNull()
+            val supportsResize = runCatching {
+                nativeBridge.nativeSupportsCameraSideResize(ptr)
+            }.getOrDefault(true)
+            if (!supportsResize) {
+                currentCapabilities = currentCapabilities.copy(supportsCameraSideResize = false)
+                logBuffer?.log("PTP", "Initial setup reported camera-side resize unsupported")
+            }
+        }
+        currentWifiResizeEnabled = resizeForMobile
+        return handles
     }
 
     suspend fun connectUsb(deviceName: String) {
@@ -145,11 +251,16 @@ class CameraSessionController(
 
             val initialMode = TransportMode.UsbOtg(
                 deviceName = deviceName,
-                productName = "Fujifilm X-T5 (USB)"
+                productName = "Fujifilm (USB)"
             )
             activeTransport = initialMode
             transportDetachedFlag = false
             transferCancelledFlag = false
+            currentCapabilities = CameraCapabilities(
+                supportsCameraSideResize = false,
+                bleVariant = BleProtocolVariant.AUTO
+            )
+            connectedCameraModelName = null
 
             var resolvedMode: TransportMode.UsbOtg = initialMode
             try {
@@ -166,6 +277,7 @@ class CameraSessionController(
                     productId = usbHandle.productId
                 )
                 activeTransport = resolvedMode
+                connectedCameraModelName = usbHandle.productName
 
                 transitionTo(SessionState.PtpHandshaking(resolvedMode))
 
@@ -208,7 +320,7 @@ class CameraSessionController(
 
                 readyObjectHandles = handles
                 currentWifiResizeEnabled = null
-                transitionTo(SessionState.Ready(resolvedMode, handles))
+                transitionTo(SessionState.Ready(resolvedMode, handles, currentCapabilities))
             } catch (ce: CancellationException) {
                 teardownLocked(SessionState.Idle)
                 throw ce
@@ -241,14 +353,19 @@ class CameraSessionController(
                 return@withContext null
             }
             val mode = activeTransport
-            if (mode is TransportMode.WifiBle) {
+            if (isWifiIpTransport(mode) && currentCapabilities.supportsCameraSideResize) {
                 val targetResize = if (isRaf) false else resizeJpegTo3M
                 if (currentWifiResizeEnabled != targetResize) {
-                    val ok = nativeBridge.nativeSetResizeForMobile(ptr, targetResize)
-                    if (ok) {
-                        currentWifiResizeEnabled = targetResize
-                    } else {
-                        logNativeDiag(ptr, "PTP")
+                    when (nativeBridge.nativeSetResizeModeStatus(ptr, targetResize)) {
+                        NativePtpBridge.RESIZE_STATUS_OK -> {
+                            currentWifiResizeEnabled = targetResize
+                        }
+                        NativePtpBridge.RESIZE_STATUS_UNSUPPORTED -> {
+                            markCameraSideResizeUnsupported(ptr)
+                        }
+                        else -> {
+                            logNativeDiag(ptr, "PTP")
+                        }
                     }
                 }
             }
@@ -338,14 +455,28 @@ class CameraSessionController(
 
                 nativeBridge.nativeCancelActiveTransfer(ptr, false)
 
-                val useCameraSideResize = mode is TransportMode.WifiBle && !isRaf && resizeJpegTo3M
-                if (mode is TransportMode.WifiBle && !isRaf && currentWifiResizeEnabled != resizeJpegTo3M) {
-                    val ok = nativeBridge.nativeSetResizeForMobile(ptr, resizeJpegTo3M)
-                    if (!ok) {
-                        logNativeDiag(ptr, "PTP")
-                        throw IOException("Impossibile configurare resize 3M su Wi-Fi")
+                var useCameraSideResize = isWifiIpTransport(mode) &&
+                    !isRaf &&
+                    resizeJpegTo3M &&
+                    currentCapabilities.supportsCameraSideResize
+                if (isWifiIpTransport(mode) &&
+                    !isRaf &&
+                    currentCapabilities.supportsCameraSideResize &&
+                    currentWifiResizeEnabled != resizeJpegTo3M
+                ) {
+                    when (nativeBridge.nativeSetResizeModeStatus(ptr, resizeJpegTo3M)) {
+                        NativePtpBridge.RESIZE_STATUS_OK -> {
+                            currentWifiResizeEnabled = resizeJpegTo3M
+                        }
+                        NativePtpBridge.RESIZE_STATUS_UNSUPPORTED -> {
+                            markCameraSideResizeUnsupported(ptr)
+                            useCameraSideResize = false
+                        }
+                        else -> {
+                            logNativeDiag(ptr, "PTP")
+                            throw IOException("Impossibile configurare resize 3M su Wi-Fi")
+                        }
                     }
-                    currentWifiResizeEnabled = resizeJpegTo3M
                 }
 
                 var offset = 0L
@@ -442,11 +573,12 @@ class CameraSessionController(
         } finally {
             activeTransferCount.decrementAndGet()
             if (sessionPtr != 0L && !transportDetachedFlag && _state.value is SessionState.Transferring) {
-                val restored = if (initialStateBeforeTransfer is SessionState.Ready) {
-                    initialStateBeforeTransfer
-                } else {
-                    SessionState.Ready(mode, readyObjectHandles)
-                }
+                val restored = SessionState.Ready(
+                    transport = mode,
+                    objectHandles = (initialStateBeforeTransfer as? SessionState.Ready)?.objectHandles
+                        ?: readyObjectHandles,
+                    capabilities = currentCapabilities
+                )
                 transitionTo(restored)
             }
         }
@@ -581,6 +713,9 @@ class CameraSessionController(
                     runCatching { wifiManager.release() }
                     runCatching { bleWakeManager.close() }
                 }
+                is TransportMode.WifiDirect -> {
+                    runCatching { wifiManager.release() }
+                }
                 is TransportMode.UsbOtg -> {
                     runCatching { usbManager.release() }
                 }
@@ -590,9 +725,26 @@ class CameraSessionController(
             activeTransport = null
             readyObjectHandles = emptyList()
             currentWifiResizeEnabled = null
+            currentCapabilities = CameraCapabilities()
+            connectedCameraModelName = null
             transferCancelledFlag = false
             transportDetachedFlag = false
             transitionTo(finalState)
+        }
+    }
+
+    private fun isWifiIpTransport(mode: TransportMode?): Boolean {
+        return mode is TransportMode.WifiBle || mode is TransportMode.WifiDirect
+    }
+
+    private fun markCameraSideResizeUnsupported(ptr: Long) {
+        logNativeDiag(ptr, "PTP")
+        if (currentCapabilities.supportsCameraSideResize) {
+            currentCapabilities = currentCapabilities.copy(supportsCameraSideResize = false)
+            logBuffer?.log(
+                "PTP",
+                "CompressSmall_D226 unsupported by body; switching to local JpegLocalResizer fallback"
+            )
         }
     }
 

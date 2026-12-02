@@ -33,8 +33,8 @@ android {
         applicationId = "com.fujimanager"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.1"
+        versionCode = 4
+        versionName = "1.1.0"
 
         buildConfigField("String", "GITHUB_REPO_OWNER", "\"NewtonH725\"")
         buildConfigField("String", "GITHUB_REPO_NAME", "\"Fuji-Manager\"")
