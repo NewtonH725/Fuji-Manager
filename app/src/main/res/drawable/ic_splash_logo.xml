@@ -7,8 +7,8 @@
     <group
         android:pivotX="54"
         android:pivotY="54"
-        android:scaleX="1.28"
-        android:scaleY="1.28">
+        android:scaleX="1.65"
+        android:scaleY="1.65">
 
         <!-- FUJI & MANAGER (#FEFEFE) -->
         <path

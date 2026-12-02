@@ -20,6 +20,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,6 +39,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.animation.doOnEnd
 import androidx.core.content.ContextCompat
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -62,30 +78,8 @@ class MainActivity : ComponentActivity() {
         val isColdStart = savedInstanceState == null
         isSplashFinished = !isColdStart
         if (isColdStart) {
-            val splashStartTime = SystemClock.elapsedRealtime()
-            val contentView: View = findViewById(android.R.id.content)
-            contentView.viewTreeObserver.addOnPreDrawListener(
-                object : ViewTreeObserver.OnPreDrawListener {
-                    override fun onPreDraw(): Boolean {
-                        val elapsed = SystemClock.elapsedRealtime() - splashStartTime
-                        return if (elapsed >= SPLASH_DURATION_MS) {
-                            contentView.viewTreeObserver.removeOnPreDrawListener(this)
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                }
-            )
             splashScreen.setOnExitAnimationListener { splashScreenView ->
-                ObjectAnimator.ofFloat(splashScreenView, View.ALPHA, 1f, 0f).apply {
-                    duration = SPLASH_EXIT_FADE_MS
-                    doOnEnd {
-                        splashScreenView.remove()
-                        isSplashFinished = true
-                    }
-                    start()
-                }
+                splashScreenView.remove()
             }
         }
 
@@ -137,8 +131,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     viewModel.checkForAppUpdates(ignoredTag = getIgnoredUpdateTag(this@MainActivity))
                     if (!isSplashFinished) {
-                        // Fallback difensivo se un OEM non invoca OnExitAnimationListener
-                        delay(SPLASH_DURATION_MS + SPLASH_EXIT_FADE_MS + 150L)
+                        delay(SPLASH_DURATION_MS)
                         isSplashFinished = true
                     }
                 }
@@ -242,6 +235,28 @@ class MainActivity : ComponentActivity() {
                         onDismissUpdateStatus = { viewModel.dismissUpdateStatusMessage() },
                         batchProgressFlow = viewModel.batchProgress
                     )
+                }
+
+                AnimatedVisibility(
+                    visible = !isSplashFinished,
+                    exit = fadeOut(animationSpec = tween(durationMillis = SPLASH_EXIT_FADE_MS.toInt()))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF202020)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_splash_logo),
+                            contentDescription = "FujiManager",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp)
+                                .aspectRatio(1f)
+                        )
+                    }
                 }
             }
         }
