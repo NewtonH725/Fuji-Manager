@@ -24,7 +24,9 @@ sealed interface SessionState {
     data class Ready(
         val transport: TransportMode,
         val objectHandles: List<Int>,
-        val capabilities: CameraCapabilities = CameraCapabilities()
+        val capabilities: CameraCapabilities = CameraCapabilities(),
+        val availableCardSlots: List<Int> = emptyList(),
+        val activeCardSlot: Int = 0
     ) : SessionState
 
     data class Transferring(

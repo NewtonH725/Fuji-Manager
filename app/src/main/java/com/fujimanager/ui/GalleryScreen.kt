@@ -110,6 +110,7 @@ fun GalleryScreen(
     onDisconnect: () -> Unit,
     onSelectFilter: (MediaFilter) -> Unit,
     onToggleSortOrder: () -> Unit = {},
+    onSwitchCardSlot: (Int) -> Unit = {},
     onToggleSelection: (Int) -> Unit,
     onClearSelection: () -> Unit,
     onSelectQualityMode: (JpegQualityMode) -> Unit,
@@ -238,14 +239,12 @@ fun GalleryScreen(
                             )
                         }
                     }
-                    if (BuildConfig.DEBUG) {
-                        IconButton(onClick = { showDebugSheet = true }) {
-                            Icon(
-                                imageVector = Icons.Default.Info,
-                                contentDescription = "Log diagnostico",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                    IconButton(onClick = { showDebugSheet = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "Log diagnostico",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             )
@@ -298,6 +297,16 @@ fun GalleryScreen(
                 BatchSummaryBanner(
                     summary = summary,
                     onDismiss = onDismissSummary
+                )
+            }
+
+            if (uiState.availableCardSlots.size > 1) {
+                CardSlotSelectorBar(
+                    slots = uiState.availableCardSlots,
+                    activeSlot = uiState.activeCardSlot,
+                    isSwitching = uiState.isSwitchingCardSlot,
+                    enabled = !uiState.isBatchActive && !uiState.isSwitchingCardSlot,
+                    onSelectSlot = onSwitchCardSlot
                 )
             }
 
@@ -750,6 +759,48 @@ private fun BatchSummaryBanner(
             ) {
                 Text("Chiudi")
             }
+        }
+    }
+}
+
+@Composable
+private fun CardSlotSelectorBar(
+    slots: List<Int>,
+    activeSlot: Int,
+    isSwitching: Boolean,
+    enabled: Boolean,
+    onSelectSlot: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Scheda SD:",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        slots.forEach { slotId ->
+            FilterChip(
+                selected = activeSlot == slotId,
+                enabled = enabled,
+                onClick = { onSelectSlot(slotId) },
+                label = { Text("Slot $slotId", maxLines = 1) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            )
+        }
+        if (isSwitching) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.primary
+            )
         }
     }
 }

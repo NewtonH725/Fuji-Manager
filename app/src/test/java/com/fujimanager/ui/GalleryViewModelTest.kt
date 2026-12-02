@@ -424,6 +424,144 @@ class GalleryViewModelTest {
         assertEquals(GallerySortOrder.OLDEST_FIRST, vmRestored.uiState.value.sortOrder)
     }
 
+    @Test
+    fun switchCardSlotReloadsHandlesAndClearsVolatileCachesEvenWithIdenticalHandles() = runBlocking {
+        var activeSlot = 1
+        val fakeBridge = object : NativePtpBridge {
+            override fun nativeCreate(): Long = 1L
+            override fun nativeDestroy(sessionPtr: Long) {}
+            override fun nativeConnectIp(
+                sessionPtr: Long,
+                ip: String,
+                port: Int,
+                netHandle: Long,
+                connectTimeoutMs: Int,
+                ioTimeoutMs: Int
+            ): Boolean = true
+
+            override fun nativeConnectUsb(
+                sessionPtr: Long,
+                usbFd: Int,
+                bulkInEp: Int,
+                bulkOutEp: Int,
+                intInEp: Int,
+                maxPacketSize: Int
+            ): Boolean = true
+
+            override fun nativeOpenSessionAndInit(
+                sessionPtr: Long,
+                isUsbMode: Boolean,
+                resizeForMobile: Boolean
+            ): Boolean = true
+
+            override fun nativeSetResizeForMobile(sessionPtr: Long, enabled: Boolean): Boolean = true
+            override fun nativeListObjectHandles(sessionPtr: Long): IntArray = intArrayOf(3, 2, 1)
+            override fun nativeGetObjectInfo(sessionPtr: Long, objectHandle: Int): NativeObjectInfo {
+                val isRaf = activeSlot == 1
+                return NativeObjectInfo(
+                    objectHandle = objectHandle,
+                    storageId = 0x10000000 + activeSlot,
+                    objectFormat = if (isRaf) NativeObjectInfo.PTP_OF_FUJI_RAF else NativeObjectInfo.PTP_OF_EXIF_JPEG,
+                    compressedSize = 2000L,
+                    filename = if (isRaf) "DSCF000$objectHandle.RAF" else "DSCF000$objectHandle.JPG",
+                    captureDate = "20261202T120000",
+                    imageWidth = 7728,
+                    imageHeight = 5152,
+                    thumbCompressedSize = 4096
+                )
+            }
+
+            override fun nativeGetThumb(sessionPtr: Long, objectHandle: Int): ByteArray =
+                byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+
+            override fun nativeGetPartialObject(
+                sessionPtr: Long,
+                objectHandle: Int,
+                offset: Long,
+                maxBytes: Int,
+                outBuffer: ByteArray
+            ): Int = 0
+
+            override fun nativeCloseSession(sessionPtr: Long): Boolean = true
+            override fun nativeCancelActiveTransfer(sessionPtr: Long, cancelled: Boolean) {}
+            override fun nativeNotifyTransportDetached(sessionPtr: Long) {}
+            override fun nativeGetAvailableCardSlots(sessionPtr: Long): IntArray = intArrayOf(1, 2)
+            override fun nativeGetActiveCardSlot(sessionPtr: Long): Int = activeSlot
+            override fun nativeSwitchCardSlot(sessionPtr: Long, slotId: Int): Boolean {
+                activeSlot = slotId
+                return true
+            }
+        }
+
+        val fakeUsb = object : UsbCameraGateway {
+            override val attachedCamera = MutableStateFlow<UsbCameraInfo?>(
+                UsbCameraInfo("/dev/bus/usb/001/002", "X-T5", TransportMode.FUJIFILM_VENDOR_ID, 0x02F3)
+            )
+
+            override suspend fun openAndClaim(deviceName: String, onDetached: () -> Unit): UsbConnectionHandle =
+                UsbConnectionHandle(deviceName, "X-T5", TransportMode.FUJIFILM_VENDOR_ID, 0x02F3, 55, 0x81, 0x02, 0x83, 512)
+
+            override fun release() {}
+        }
+
+        val fakeBle = object : BleWakeGateway {
+            override suspend fun wakeCameraWifi(cameraMacAddress: String, onWakeStarted: () -> Unit) =
+                CameraWifiCredentials("XT5", "pass")
+
+            override fun close() {}
+        }
+
+        val fakeWifi = object : WifiApGateway {
+            override suspend fun joinCameraAp(
+                ssid: String,
+                passphrase: String?,
+                bssid: String?,
+                isHidden: Boolean,
+                onNetworkLost: () -> Unit
+            ) = BoundWifiSession(1L, ssid)
+
+            override fun release() {}
+        }
+
+        val controller = CameraSessionController(
+            bleWakeManager = fakeBle,
+            wifiManager = fakeWifi,
+            usbManager = fakeUsb,
+            nativeBridge = fakeBridge,
+            externalScope = testScope,
+            ptpDispatcher = ptpExecutor.asCoroutineDispatcher(),
+            wifiSettlingDelayMs = 0L,
+            wifiConnectRetryDelayMs = 0L
+        )
+
+        val saver = MediaStoreSaver(contentResolver = null)
+        val resizer = JpegLocalResizer(tempFolder.newFolder("resize_slot"), saver)
+        val thumbCache = ThumbDiskCache(tempFolder.newFolder("thumbs_slot"))
+
+        val vm = GalleryViewModel(
+            sessionController = controller,
+            usbManager = fakeUsb,
+            thumbDiskCache = thumbCache,
+            mediaStoreSaver = saver,
+            jpegLocalResizer = resizer,
+            decodeThumbnail = { ImageBitmap(4, 4) }
+        )
+
+        controller.connectUsb("/dev/bus/usb/001/002")
+        waitUntil { vm.uiState.value.sessionState is SessionState.Ready }
+        assertEquals(listOf(1, 2), vm.uiState.value.availableCardSlots)
+        assertEquals(1, vm.uiState.value.activeCardSlot)
+
+        vm.toggleSelection(3)
+        waitUntil { vm.uiState.value.objectInfoMap[3]?.isRaf == true }
+
+        // Passa allo Slot 2 (stessi handle 3,2,1 ma file JPEG) -> azzera selezione/cache e aggiorna activeCardSlot
+        vm.switchCardSlot(2)
+        waitUntil { vm.uiState.value.activeCardSlot == 2 && !vm.uiState.value.isSwitchingCardSlot }
+        assertTrue(vm.uiState.value.selectedHandles.isEmpty())
+        waitUntil { vm.uiState.value.objectInfoMap[3]?.isJpeg == true }
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

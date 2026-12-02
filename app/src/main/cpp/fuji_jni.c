@@ -564,6 +564,134 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeConnectUsb(
     return JNI_TRUE;
 }
 
+static int configure_xapp_card_for_slot(struct PtpRuntime *rt, int slot_id) {
+    if (rt == NULL) {
+        return PTP_RUNTIME_ERR;
+    }
+    fujipriv_t *fuji = fuji_get(rt);
+    if (fuji == NULL) {
+        return PTP_RUNTIME_ERR;
+    }
+
+    int target_slot = slot_id > 0 ? slot_id : 1;
+    uint8_t dat = (uint8_t)target_slot;
+    int rc = ptp_set_prop_value_data(rt, PTP_DPC_FUJI_StorageID_D244, &dat, sizeof(dat));
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+    fuji->card_id = target_slot;
+
+    rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_CompressSmall_D226, 0);
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+    rc = ptp_set_prop_value16(rt, PTP_DPC_FUJI_EnableCorrectFileSize_D227, 0);
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+
+    /* Conferma StorageID attivo come in fuji_config_card() */
+    ptp_get_prop_value(rt, PTP_DPC_FUJI_StorageID_D244);
+
+    /* GetPreviewObjectInfo / GetPreviewThumb sono opzionali al cambio slot:
+     * su X-T5 possono restituire PTP_CHECK_CODE (2009), ma D620/D621 restano validi. */
+    struct PtpCommand cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.code = PTP_OC_FUJI_GetPreviewObjectInfo;
+    cmd.param_length = 1;
+    cmd.params[0] = 0x10000001u;
+    rc = ptp_send(rt, &cmd);
+    if (rc == 0) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.code = PTP_OC_FUJI_GetPreviewThumb;
+        cmd.param_length = 1;
+        cmd.params[0] = 0x10000001u;
+        ptp_send(rt, &cmd);
+    } else if (rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.code = PTP_OC_FUJI_GetFilterProps;
+    cmd.param_length = 0;
+    rc = ptp_send(rt, &cmd);
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+
+    rc = ptp_get_prop_value(rt, PTP_DPC_FUJI_Unknown_D22B);
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.code = PTP_OC_FUJI_GetImageImportDates;
+    cmd.param_length = 2;
+    cmd.params[0] = 0;
+    cmd.params[1] = 30000;
+    rc = ptp_send(rt, &cmd);
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+
+    rc = ptp_get_prop_value(rt, PTP_DPC_FUJI_FilteredObjectCount_D620);
+    if (rc != 0 && rc != PTP_CHECK_CODE) {
+        return rc;
+    }
+
+    ptp_mutex_lock(rt);
+    rc = ptp_get_prop_value(rt, PTP_DPC_FUJI_FilteredObjectHandles_D621);
+    if (rc != 0) {
+        ptp_mutex_unlock(rt);
+        return rc;
+    }
+
+    uint32_t n = 0;
+    unsigned int len = 0;
+    ptp_read_u32(ptp_get_payload(rt), &n);
+    struct FujiCard *card = fuji_get_card(rt);
+    if (card != NULL) {
+        card->n_available_objects = n;
+        if (card->object_handle_list != NULL) {
+            free(card->object_handle_list);
+            card->object_handle_list = NULL;
+        }
+        if (n > 0) {
+            card->object_handle_list = (uint32_t *)malloc(sizeof(uint32_t) * n);
+            if (card->object_handle_list != NULL) {
+                ptp_read_uint32_array_s(
+                    ptp_get_payload(rt),
+                    ptp_get_payload(rt) + ptp_get_payload_length(rt),
+                    card->object_handle_list,
+                    n,
+                    &len
+                );
+            } else {
+                card->n_available_objects = 0;
+            }
+        }
+    }
+    ptp_mutex_unlock(rt);
+
+    if (card != NULL && card->n_available_objects == 0) {
+        struct PtpArray *arr = NULL;
+        int std_rc = ptp_get_object_handles(rt, -1, 0x0, 0x0, &arr);
+        if (std_rc == 0 && arr != NULL) {
+            if (arr->length > 0) {
+                card->object_handle_list = (uint32_t *)malloc(sizeof(uint32_t) * arr->length);
+                if (card->object_handle_list != NULL) {
+                    memcpy(card->object_handle_list, arr->data, sizeof(uint32_t) * arr->length);
+                    card->n_available_objects = arr->length;
+                }
+            }
+            free(arr);
+        } else if (arr != NULL) {
+            free(arr);
+        }
+    }
+    return 0;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeOpenSessionAndInit(
     JNIEnv *env,
@@ -628,7 +756,39 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeOpenSessionAndInit(
 
     ctx->session_open = true;
     ctx->supports_camera_resize = true;
-    set_diag(ctx, "fuji_setup ok (transport=%d cam=%s)", fuji->transport, ctx->camera_name);
+
+    struct FujiCard *active_card = fuji_get_card(rt);
+    if (fuji->transport == FUJI_FEATURE_XAPP_WIRELESS_COMM &&
+        (active_card == NULL || active_card->n_available_objects == 0) &&
+        fuji->num_objects <= 0) {
+        int current_slot = fuji->card_id > 0 ? fuji->card_id : 1;
+        int cfg_rc = configure_xapp_card_for_slot(rt, current_slot);
+        LOGI("Configured XApp active slot %d (rc=%d)", current_slot, cfg_rc);
+        active_card = fuji_get_card(rt);
+
+        if ((active_card == NULL || active_card->n_available_objects == 0) &&
+            fuji->num_objects <= 0 &&
+            fuji->cards[1].id != 0 &&
+            fuji->cards[1].id != fuji->card_id) {
+            int alt_slot = fuji->cards[1].id;
+            int sw_rc = configure_xapp_card_for_slot(rt, alt_slot);
+            LOGI("Auto-switched XApp card slot to %d (rc=%d)", alt_slot, sw_rc);
+            active_card = fuji_get_card(rt);
+        }
+    }
+
+    set_diag(
+        ctx,
+        "fuji_setup ok (tr=%d state=%d numObj=%d cardId=%d cardN=%u c0=%d c1=%d cam=%s)",
+        fuji->transport,
+        fuji->camera_state,
+        fuji->num_objects,
+        fuji->card_id,
+        active_card != NULL ? active_card->n_available_objects : 0u,
+        fuji->cards[0].id,
+        fuji->cards[1].id,
+        ctx->camera_name
+    );
 
     if (fuji->transport == FUJI_FEATURE_XAPP_WIRELESS_COMM) {
         uint16_t val = ctx->resize_for_mobile ? 1 : 2;
@@ -822,6 +982,15 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeListObjectHandles(
             n = (int)card->n_available_objects;
         }
         if (n <= 0) {
+            set_diag(
+                ctx,
+                "IP list empty (tr=%d state=%d numObj=%d cardId=%d cardN=%u)",
+                fuji->transport,
+                fuji->camera_state,
+                fuji->num_objects,
+                fuji->card_id,
+                card != NULL ? card->n_available_objects : 0u
+            );
             return (*env)->NewIntArray(env, 0);
         }
         jsize count = (jsize)n;
@@ -1145,4 +1314,110 @@ Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeSupportsCameraSideResize(
         return JNI_FALSE;
     }
     return ctx->supports_camera_resize ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetAvailableCardSlots(
+    JNIEnv *env,
+    jobject thiz,
+    jlong session_ptr
+) {
+    (void)thiz;
+
+    FujiSessionContext *ctx = from_handle(session_ptr);
+    if (ctx == NULL || ctx->rt == NULL || !ctx->session_open || ctx->transport != TRANSPORT_IP) {
+        return (*env)->NewIntArray(env, 0);
+    }
+
+    fujipriv_t *fuji = fuji_get(ctx->rt);
+    if (fuji == NULL) {
+        return (*env)->NewIntArray(env, 0);
+    }
+
+    int c0 = fuji->cards[0].id;
+    int c1 = fuji->cards[1].id;
+    if (c0 > 0 && c1 > 0 && c0 != c1) {
+        jint slots[2];
+        if (c0 < c1) {
+            slots[0] = c0;
+            slots[1] = c1;
+        } else {
+            slots[0] = c1;
+            slots[1] = c0;
+        }
+        jintArray arr = (*env)->NewIntArray(env, 2);
+        if (arr != NULL) {
+            (*env)->SetIntArrayRegion(env, arr, 0, 2, slots);
+        }
+        return arr;
+    }
+
+    return (*env)->NewIntArray(env, 0);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeGetActiveCardSlot(
+    JNIEnv *env,
+    jobject thiz,
+    jlong session_ptr
+) {
+    (void)env;
+    (void)thiz;
+
+    FujiSessionContext *ctx = from_handle(session_ptr);
+    if (ctx == NULL || ctx->rt == NULL || !ctx->session_open || ctx->transport != TRANSPORT_IP) {
+        return 0;
+    }
+
+    fujipriv_t *fuji = fuji_get(ctx->rt);
+    if (fuji == NULL) {
+        return 0;
+    }
+    return (jint)fuji->card_id;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_fujimanager_nativeptp_FujiNativeBridge_nativeSwitchCardSlot(
+    JNIEnv *env,
+    jobject thiz,
+    jlong session_ptr,
+    jint slot_id
+) {
+    (void)env;
+    (void)thiz;
+
+    FujiSessionContext *ctx = from_handle(session_ptr);
+    if (ctx == NULL || ctx->rt == NULL || !ctx->session_open || ctx->transport != TRANSPORT_IP) {
+        return JNI_FALSE;
+    }
+
+    struct PtpRuntime *rt = ctx->rt;
+    fujipriv_t *fuji = fuji_get(rt);
+    if (fuji == NULL) {
+        return JNI_FALSE;
+    }
+
+    if (fuji->transport != FUJI_FEATURE_XAPP_WIRELESS_COMM) {
+        return JNI_FALSE;
+    }
+
+    int rc = configure_xapp_card_for_slot(rt, (int)slot_id);
+    if (rc != 0) {
+        record_ptp_failure(ctx, "SwitchCardSlot", PTP_OC_SetDevicePropValue, rc);
+        LOGE("configure_xapp_card_for_slot(%d) failed: rc=%d", (int)slot_id, rc);
+        return JNI_FALSE;
+    }
+
+    /* Ripristina il flag resize corrente dopo il reset di CompressSmall_D226 */
+    set_resize_mode_internal(ctx, ctx->resize_for_mobile ? JNI_TRUE : JNI_FALSE);
+
+    struct FujiCard *c = fuji_get_card(rt);
+    set_diag(
+        ctx,
+        "switchCardSlot(%d) ok (cardId=%d cardN=%u)",
+        (int)slot_id,
+        fuji->card_id,
+        c != NULL ? c->n_available_objects : 0u
+    );
+    return JNI_TRUE;
 }

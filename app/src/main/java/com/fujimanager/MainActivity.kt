@@ -211,6 +211,7 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = { viewModel.disconnect() },
                         onSelectFilter = { viewModel.setFilter(it) },
                         onToggleSortOrder = { viewModel.toggleSortOrder() },
+                        onSwitchCardSlot = { viewModel.switchCardSlot(it) },
                         onToggleSelection = { viewModel.toggleSelection(it) },
                         onClearSelection = { viewModel.clearSelection() },
                         onSelectQualityMode = { viewModel.setJpegQualityMode(it) },

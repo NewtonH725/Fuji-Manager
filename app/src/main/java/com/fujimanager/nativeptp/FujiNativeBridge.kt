@@ -79,6 +79,12 @@ interface NativePtpBridge {
 
     fun nativeGetCameraName(sessionPtr: Long): String? = null
 
+    fun nativeGetAvailableCardSlots(sessionPtr: Long): IntArray = IntArray(0)
+
+    fun nativeGetActiveCardSlot(sessionPtr: Long): Int = 0
+
+    fun nativeSwitchCardSlot(sessionPtr: Long, slotId: Int): Boolean = false
+
     fun nativeSupportsCameraSideResize(sessionPtr: Long): Boolean = true
 
     companion object {
@@ -178,4 +184,10 @@ object FujiNativeBridge : NativePtpBridge {
     override external fun nativeGetCameraName(sessionPtr: Long): String?
 
     override external fun nativeSupportsCameraSideResize(sessionPtr: Long): Boolean
+
+    override external fun nativeGetAvailableCardSlots(sessionPtr: Long): IntArray
+
+    override external fun nativeGetActiveCardSlot(sessionPtr: Long): Int
+
+    override external fun nativeSwitchCardSlot(sessionPtr: Long, slotId: Int): Boolean
 }

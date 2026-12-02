@@ -96,6 +96,9 @@ data class GalleryUiState(
     val activeProfile: CameraProfile? = null,
     val bondedCameraName: String? = null,
     val bondedCameraMac: String? = null,
+    val availableCardSlots: List<Int> = emptyList(),
+    val activeCardSlot: Int = 0,
+    val isSwitchingCardSlot: Boolean = false,
     val allHandles: List<Int> = emptyList(),
     val displayedHandles: List<Int> = emptyList(),
     val objectInfoMap: Map<Int, NativeObjectInfo> = emptyMap(),
@@ -155,12 +158,12 @@ internal class ThumbRamLruCache(
     }
 
     private fun estimateBytes(bitmap: ImageBitmap): Int {
-        return (bitmap.width.coerceAtLeast(1) * bitmap.height.coerceAtLeast(1) * 4)
+        return (bitmap.width.coerceAtLeast(1) * bitmap.height.coerceAtLeast(1) * 2)
             .coerceAtLeast(1024)
     }
 
     companion object {
-        const val DEFAULT_RAM_CACHE_BYTES = 18 * 1024 * 1024
+        const val DEFAULT_RAM_CACHE_BYTES = 32 * 1024 * 1024
     }
 }
 
@@ -174,7 +177,7 @@ class GalleryViewModel(
     private val prefs: SharedPreferences? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val decodeThumbnail: (ByteArray) -> ImageBitmap? = { bytes ->
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        decodeSampledThumbnail(bytes)
     }
 ) : ViewModel() {
 
@@ -203,6 +206,8 @@ class GalleryViewModel(
 
     private var lastReadyTransport: TransportMode? = null
     private var lastReadyHandles: List<Int> = emptyList()
+    private var lastReadyCardSlot: Int = 0
+    private var lastPrefetchOrder: List<Int> = emptyList()
     private var currentBatchIndex = 0
     private var currentBatchTotal = 0
     private var updateCheckAttempted = false
@@ -218,25 +223,36 @@ class GalleryViewModel(
                 when (state) {
                     is SessionState.Ready -> {
                         val isNewList = state.objectHandles != lastReadyHandles ||
-                            state.transport != lastReadyTransport
+                            state.transport != lastReadyTransport ||
+                            state.activeCardSlot != lastReadyCardSlot
 
                         lastReadyTransport = state.transport
                         lastReadyHandles = state.objectHandles
+                        lastReadyCardSlot = state.activeCardSlot
 
                         if (isNewList) {
                             resetCatalogCachesAndState(
                                 newState = state,
                                 transport = state.transport,
                                 handles = state.objectHandles,
-                                clearItemStatuses = true
+                                clearItemStatuses = true,
+                                availableCardSlots = state.availableCardSlots,
+                                activeCardSlot = state.activeCardSlot
                             )
                             if (_uiState.value.activeFilter != MediaFilter.ALL) {
                                 startFilterIndexing(_uiState.value.activeFilter)
-                            } else if (state.objectHandles.isNotEmpty()) {
-                                onVisibleRangeChanged(0, minOf(state.objectHandles.lastIndex, 11))
+                            } else if (_uiState.value.displayedHandles.isNotEmpty()) {
+                                onVisibleRangeChanged(0, minOf(_uiState.value.displayedHandles.lastIndex, 11))
                             }
                         } else {
-                            _uiState.update { it.copy(sessionState = state, activeTransport = state.transport) }
+                            _uiState.update {
+                                it.copy(
+                                    sessionState = state,
+                                    activeTransport = state.transport,
+                                    availableCardSlots = state.availableCardSlots,
+                                    activeCardSlot = state.activeCardSlot
+                                )
+                            }
                         }
                     }
 
@@ -273,6 +289,8 @@ class GalleryViewModel(
                         filterIndexJob?.cancel()
                         lastReadyTransport = null
                         lastReadyHandles = emptyList()
+                        lastReadyCardSlot = 0
+                        lastPrefetchOrder = emptyList()
                         _batchProgress.value = null
                         resetCatalogCachesAndState(
                             newState = state,
@@ -428,6 +446,24 @@ class GalleryViewModel(
         setSortOrder(_uiState.value.sortOrder.toggled())
     }
 
+    fun switchCardSlot(slotId: Int) {
+        val current = _uiState.value
+        if (current.isBatchActive || current.isSwitchingCardSlot || current.activeCardSlot == slotId) {
+            return
+        }
+        prefetchJob?.cancel()
+        filterIndexJob?.cancel()
+        lastPrefetchOrder = emptyList()
+        _uiState.update { it.copy(isSwitchingCardSlot = true) }
+        viewModelScope.launch {
+            try {
+                sessionController.switchCardSlot(slotId)
+            } finally {
+                _uiState.update { it.copy(isSwitchingCardSlot = false) }
+            }
+        }
+    }
+
     fun setSortOrder(order: GallerySortOrder) {
         if (_uiState.value.sortOrder == order) return
         prefs?.edit()?.putString(KEY_GALLERY_SORT_ORDER, order.name)?.apply()
@@ -524,6 +560,14 @@ class GalleryViewModel(
             aheadCount = PREFETCH_AHEAD_COUNT,
             behindCount = PREFETCH_BEHIND_COUNT
         )
+
+        if (orderedHandles.all { ramCache.get(it) != null || it in unsupportedHandles }) {
+            return
+        }
+        if (prefetchJob?.isActive == true && lastPrefetchOrder == orderedHandles) {
+            return
+        }
+        lastPrefetchOrder = orderedHandles
 
         prefetchJob?.cancel()
         prefetchJob = viewModelScope.launch {
@@ -727,9 +771,12 @@ class GalleryViewModel(
         newState: SessionState,
         transport: TransportMode?,
         handles: List<Int>,
-        clearItemStatuses: Boolean
+        clearItemStatuses: Boolean,
+        availableCardSlots: List<Int> = emptyList(),
+        activeCardSlot: Int = 0
     ) {
         unsupportedHandles.clear()
+        lastPrefetchOrder = emptyList()
         ramCache.clear()
         _thumbnails.clear()
         _uiState.update { current ->
@@ -743,6 +790,9 @@ class GalleryViewModel(
             current.copy(
                 sessionState = newState,
                 activeTransport = transport,
+                availableCardSlots = availableCardSlots,
+                activeCardSlot = activeCardSlot,
+                isSwitchingCardSlot = false,
                 allHandles = handles,
                 displayedHandles = displayed,
                 objectInfoMap = emptyMap(),
@@ -888,9 +938,29 @@ class GalleryViewModel(
         const val PREFETCH_AHEAD_COUNT = 18
         const val PREFETCH_BEHIND_COUNT = 6
         const val KEY_GALLERY_SORT_ORDER = "gallery_sort_order"
+        private const val MAX_THUMB_DIMENSION_PX = 360
         private const val FILTER_INDEX_BATCH_SIZE = 16
         private const val STABLE_CAMERA_ID = CameraProfile.DEFAULT_XT5_CACHE_ID
         private val FILENAME_SEQUENCE_REGEX = Regex("""(\d+)(?!.*\d)""")
+
+        private fun decodeSampledThumbnail(bytes: ByteArray): ImageBitmap? {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            var sampleSize = 1
+            if (maxDim > MAX_THUMB_DIMENSION_PX) {
+                while ((maxDim / (sampleSize * 2)) >= MAX_THUMB_DIMENSION_PX) {
+                    sampleSize *= 2
+                }
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+        }
 
         fun computePrefetchOrder(
             handles: List<Int>,

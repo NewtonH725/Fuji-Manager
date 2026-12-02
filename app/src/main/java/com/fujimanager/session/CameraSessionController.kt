@@ -137,7 +137,7 @@ class CameraSessionController(
                 )
 
                 readyObjectHandles = handles
-                transitionTo(SessionState.Ready(mode, handles, currentCapabilities))
+                emitReadyState(mode, handles)
             } catch (ce: CancellationException) {
                 teardownLocked(SessionState.Idle)
                 throw ce
@@ -197,7 +197,7 @@ class CameraSessionController(
                 )
 
                 readyObjectHandles = handles
-                transitionTo(SessionState.Ready(mode, handles, currentCapabilities))
+                emitReadyState(mode, handles)
             } catch (ce: CancellationException) {
                 teardownLocked(SessionState.Idle)
                 throw ce
@@ -320,7 +320,7 @@ class CameraSessionController(
 
                 readyObjectHandles = handles
                 currentWifiResizeEnabled = null
-                transitionTo(SessionState.Ready(resolvedMode, handles, currentCapabilities))
+                emitReadyState(resolvedMode, handles)
             } catch (ce: CancellationException) {
                 teardownLocked(SessionState.Idle)
                 throw ce
@@ -334,6 +334,55 @@ class CameraSessionController(
                 )
             }
         }
+    }
+
+    suspend fun switchCardSlot(slotId: Int): Boolean {
+        if (isTransferActive) return false
+        return sessionMutex.withLock {
+            val currentReady = _state.value as? SessionState.Ready ?: return@withLock false
+            if (currentReady.activeCardSlot == slotId) return@withLock true
+            val ptr = sessionPtr
+            if (ptr == 0L || transportDetachedFlag) return@withLock false
+
+            val result = withContext(ptpDispatcher) {
+                val switched = nativeBridge.nativeSwitchCardSlot(ptr, slotId)
+                logNativeDiag(ptr, "PTP")
+                if (!switched) return@withContext null
+                val handles = nativeBridge.nativeListObjectHandles(ptr)?.toList()
+                if (handles.isNullOrEmpty()) {
+                    logNativeDiag(ptr, "PTP")
+                }
+                handles ?: emptyList()
+            } ?: return@withLock false
+
+            readyObjectHandles = result
+            emitReadyState(currentReady.transport, result)
+            true
+        }
+    }
+
+    private suspend fun emitReadyState(mode: TransportMode, handles: List<Int>) {
+        val ptr = sessionPtr
+        val (slots, activeSlot) = if (ptr != 0L) {
+            withContext(ptpDispatcher) {
+                val available = runCatching { nativeBridge.nativeGetAvailableCardSlots(ptr).toList() }
+                    .getOrDefault(emptyList())
+                val active = runCatching { nativeBridge.nativeGetActiveCardSlot(ptr) }
+                    .getOrDefault(0)
+                available to active
+            }
+        } else {
+            emptyList<Int>() to 0
+        }
+        transitionTo(
+            SessionState.Ready(
+                transport = mode,
+                objectHandles = handles,
+                capabilities = currentCapabilities,
+                availableCardSlots = slots,
+                activeCardSlot = activeSlot
+            )
+        )
     }
 
     /**
@@ -658,7 +707,7 @@ class CameraSessionController(
                 throw IOException("Handshake PTP/IP Wi-Fi fallito")
             }
             val list = nativeBridge.nativeListObjectHandles(ptr)?.toList()
-            if (list == null) {
+            if (list.isNullOrEmpty()) {
                 logNativeDiag(ptr, "PTP")
             }
             list ?: emptyList()
