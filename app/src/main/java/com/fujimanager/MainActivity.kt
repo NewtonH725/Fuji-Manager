@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -158,6 +159,9 @@ class MainActivity : ComponentActivity() {
                     uiState.activeTransport is TransportMode.UsbOtg
 
                 if (showCameraPicker && !usbActiveOrAttached) {
+                    BackHandler {
+                        showCameraPicker = false
+                    }
                     CameraPickerScreen(
                         bondedCameras = bondedCameras,
                         selectedMacAddress = uiState.bondedCameraMac,
@@ -372,7 +376,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        private const val SPLASH_DURATION_MS = 500L
+        private const val SPLASH_DURATION_MS = 750L
         private const val SPLASH_EXIT_FADE_MS = 150L
     }
 }

@@ -2,6 +2,7 @@ package com.fujimanager.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -146,6 +147,14 @@ fun GalleryScreen(
     }
     var showDebugSheet by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+
+    BackHandler(
+        enabled = uiState.selectedHandles.isNotEmpty() &&
+            !showDebugSheet &&
+            !(showUpdateDialog && uiState.availableUpdate != null)
+    ) {
+        onClearSelection()
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
